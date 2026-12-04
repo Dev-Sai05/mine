@@ -1,0 +1,203 @@
+import tkinter as tk
+from tkinter import ttk
+import math
+
+class WaterReminderApp:
+    def __init__(self, root):
+        self.root = root
+        self.root.title("Hydration Buddy")
+        
+        # Make the window frameless, always-on-top, and positioned at bottom-right
+        self.root.overrideredirect(True)
+        self.root.attributes("-topmost", True)
+        self.root.configure(bg="#F0F4F8")
+        
+        # Default settings (in seconds)
+        self.interval_seconds = 30 * 60  # Default 30 mins
+        self.snooze_seconds = 10 * 60    # 10 mins snooze
+        self.remaining_seconds = self.interval_seconds
+        self.is_popup_active = False
+        self.timer_id = None
+        self.anim_step = 0
+
+        # Window dimensions & positioning (Bottom Right of Screen)
+        self.win_width = 300
+        self.win_height = 240
+        screen_w = self.root.winfo_screenwidth()
+        screen_h = self.root.winfo_screenheight()
+        x_pos = screen_w - self.win_width - 30
+        y_pos = screen_h - self.win_height - 70
+        self.root.geometry(f"{self.win_width}x{self.win_height}+{x_pos}+{y_pos}")
+
+        # Allow dragging the widget around your desktop
+        self.root.bind("<Button-1>", self.start_move)
+        self.root.bind("<B1-Motion>", self.do_move)
+
+        self.setup_ui()
+        self.start_timer()
+        self.animate_character()
+
+    def start_move(self, event):
+        self.x = event.x
+        self.y = event.y
+
+    def do_move(self, event):
+        deltax = event.x - self.x
+        deltay = event.y - self.y
+        x = self.root.winfo_x() + deltax
+        y = self.root.winfo_y() + deltay
+        self.root.geometry(f"+{x}+{y}")
+
+    def setup_ui(self):
+        # Main container with subtle border
+        self.frame = tk.Frame(self.root, bg="#FFFFFF", highlightbackground="#CBD5E1", highlightthickness=2)
+        self.frame.pack(fill="both", expand=True)
+
+        # Top Bar (Settings & Close)
+        top_bar = tk.Frame(self.frame, bg="#FFFFFF")
+        top_bar.pack(fill="x", padx=8, pady=(6, 0))
+
+        self.interval_var = tk.StringVar(value="30m")
+        interval_menu = ttk.Combobox(
+            top_bar, textvariable=self.interval_var, values=["30m", "1hr", "Test (5s)"], 
+            width=8, state="readonly", font=("Segoe UI", 8)
+        )
+        interval_menu.pack(side="left")
+        interval_menu.bind("<<ComboboxSelected>>", self.change_interval)
+
+        self.timer_label = tk.Label(top_bar, text="30:00", bg="#FFFFFF", fg="#64748B", font=("Segoe UI", 9, "bold"))
+        self.timer_label.pack(side="left", padx=10)
+
+        close_btn = tk.Button(
+            top_bar, text="✕", bg="#FFFFFF", fg="#94A3B8", bd=0, 
+            font=("Segoe UI", 9, "bold"), cursor="hand2", command=self.root.destroy
+        )
+        close_btn.pack(side="right")
+
+        # Speech Bubble (Text Cloud)
+        self.bubble_frame = tk.Frame(self.frame, bg="#E0F2FE", padx=10, pady=6)
+        self.bubble_frame.pack(fill="x", padx=15, pady=(8, 4))
+        
+        self.speech_label = tk.Label(
+            self.bubble_frame, text="Staying hydrated! Next sip soon.", 
+            bg="#E0F2FE", fg="#0369A1", font=("Segoe UI", 9, "bold"), wraplength=240
+        )
+        self.speech_label.pack()
+
+        # Character Canvas (Cute animated companion)
+        self.canvas = tk.Canvas(self.frame, width=100, height=90, bg="#FFFFFF", highlightthickness=0)
+        self.canvas.pack(pady=2)
+        self.draw_character(0)
+
+        # Action Buttons Frame (Hidden until reminder triggers)
+        self.btn_frame = tk.Frame(self.frame, bg="#FFFFFF")
+        
+        self.yes_btn = tk.Button(
+            self.btn_frame, text="💧 Yes, I drank!", bg="#0284C7", fg="#FFFFFF", 
+            font=("Segoe UI", 9, "bold"), bd=0, padx=10, pady=5, cursor="hand2",
+            command=self.confirm_drank
+        )
+        self.yes_btn.pack(side="left", padx=5)
+
+        self.snooze_btn = tk.Button(
+            self.btn_frame, text="💤 Snooze 10m", bg="#E2E8F0", fg="#334155", 
+            font=("Segoe UI", 9), bd=0, padx=8, pady=5, cursor="hand2",
+            command=self.snooze_reminder
+        )
+        self.snooze_btn.pack(side="left", padx=5)
+
+    def draw_character(self, offset_y):
+        self.canvas.delete("all")
+        # Cute Office Buddy (Suit + Hair + Friendly Face)
+        y = offset_y
+        # Body / Suit
+        self.canvas.create_oval(28, 52 + y, 72, 95 + y, fill="#1E293B", outline="")
+        self.canvas.create_polygon(44, 54 + y, 56, 54 + y, 50, 72 + y, fill="#FFFFFF") # Shirt collar
+        # Hair (back)
+        self.canvas.create_oval(26, 12 + y, 74, 62 + y, fill="#0F172A", outline="")
+        # Face
+        self.canvas.create_oval(32, 18 + y, 68, 54 + y, fill="#FDE68A", outline="")
+        # Eyes
+        self.canvas.create_oval(40, 32 + y, 44, 37 + y, fill="#0F172A", outline="")
+        self.canvas.create_oval(56, 32 + y, 60, 37 + y, fill="#0F172A", outline="")
+        # Smile
+        self.canvas.create_arc(45, 38 + y, 55, 46 + y, start=190, extent=160, style="arc", width=2, outline="#0F172A")
+        # Water Glass prop when alert is active
+        if self.is_popup_active:
+            self.canvas.create_rectangle(72, 42 + y, 86, 62 + y, fill="#38BDF8", outline="#0284C7", width=2)
+
+    def animate_character(self):
+        # Gentle floating/bouncing animation
+        self.anim_step += 0.2
+        speed = 4 if self.is_popup_active else 1.5
+        offset = math.sin(self.anim_step) * speed
+        self.draw_character(offset)
+        self.root.after(50, self.animate_character)
+
+    def change_interval(self, event=None):
+        choice = self.interval_var.get()
+        if choice == "30m":
+            self.interval_seconds = 30 * 60
+        elif choice == "1hr":
+            self.interval_seconds = 60 * 60
+        else:
+            self.interval_seconds = 5  # Quick test mode
+        self.reset_to_idle()
+
+    def start_timer(self):
+        if self.timer_id:
+            self.root.after_cancel(self.timer_id)
+        self.update_countdown()
+
+    def update_countdown(self):
+        mins, secs = divmod(self.remaining_seconds, 60)
+        self.timer_label.config(text=f"{mins:02d}:{secs:02d}")
+
+        if self.remaining_seconds > 0:
+            self.remaining_seconds -= 1
+            self.timer_id = self.root.after(1000, self.update_countdown)
+        else:
+            self.trigger_alert()
+
+    def trigger_alert(self):
+        self.is_popup_active = True
+        self.root.deiconify()  # Bring back to screen if minimized/hidden
+        self.root.lift()
+        self.root.bell()       # Gentle system chime
+        
+        self.bubble_frame.config(bg="#FEF08A")
+        self.speech_label.config(
+            text="💧 Time to drink water! Take a quick sip.", 
+            bg="#FEF08A", fg="#854D0E"
+        )
+        self.btn_frame.pack(pady=(4, 8))
+
+    def confirm_drank(self):
+        self.reset_to_idle()
+
+    def snooze_reminder(self):
+        self.is_popup_active = False
+        self.btn_frame.pack_forget()
+        self.remaining_seconds = self.snooze_seconds
+        self.bubble_frame.config(bg="#E0F2FE")
+        self.speech_label.config(
+            text="Snoozed for 10 mins. I'll remind you!", 
+            bg="#E0F2FE", fg="#0369A1"
+        )
+        self.start_timer()
+
+    def reset_to_idle(self):
+        self.is_popup_active = False
+        self.btn_frame.pack_forget()
+        self.remaining_seconds = self.interval_seconds
+        self.bubble_frame.config(bg="#E0F2FE")
+        self.speech_label.config(
+            text="Great job! Next water break soon.", 
+            bg="#E0F2FE", fg="#0369A1"
+        )
+        self.start_timer()
+
+if __name__ == "__main__":
+    root = tk.Tk()
+    app = WaterReminderApp(root)
+    root.mainloop()
