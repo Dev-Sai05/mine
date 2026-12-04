@@ -2,137 +2,233 @@ import tkinter as tk
 from tkinter import ttk
 import math
 
-class WaterReminderApp:
+class WalkingWaterBuddy:
     def __init__(self, root):
         self.root = root
-        self.root.title("Hydration Buddy")
+        self.root.title("Walking Hydration Buddy")
         
-        # Make the window frameless, always-on-top, and positioned at bottom-right
+        # Transparent background setup (works cleanly on Windows & macOS)
+        self.transparent_color = "#abcdef"
         self.root.overrideredirect(True)
         self.root.attributes("-topmost", True)
-        self.root.configure(bg="#F0F4F8")
-        
-        # Default settings (in seconds)
+        self.root.configure(bg=self.transparent_color)
+        try:
+            self.root.attributes("-transparentcolor", self.transparent_color)
+        except tk.TclError:
+            # Fallback for Linux/macOS window managers that use -transparent
+            try:
+                self.root.wm_attributes("-transparent", True)
+            except tk.TclError:
+                pass
+
+        # Timers (in seconds)
         self.interval_seconds = 30 * 60  # Default 30 mins
         self.snooze_seconds = 10 * 60    # 10 mins snooze
         self.remaining_seconds = self.interval_seconds
-        self.is_popup_active = False
         self.timer_id = None
-        self.anim_step = 0
 
-        # Window dimensions & positioning (Bottom Right of Screen)
-        self.win_width = 300
-        self.win_height = 240
-        screen_w = self.root.winfo_screenwidth()
-        screen_h = self.root.winfo_screenheight()
-        x_pos = screen_w - self.win_width - 30
-        y_pos = screen_h - self.win_height - 70
-        self.root.geometry(f"{self.win_width}x{self.win_height}+{x_pos}+{y_pos}")
+        # Screen & Movement Coordinates
+        self.win_width = 320
+        self.win_height = 250
+        self.screen_w = self.root.winfo_screenwidth()
+        self.screen_h = self.root.winfo_screenheight()
+        
+        self.y_pos = self.screen_h - self.win_height - 45  # Just above taskbar
+        self.offscreen_x = self.screen_w + 10              # Hidden off right edge
+        self.target_x = self.screen_w - self.win_width - 30 # Resting spot
+        self.current_x = self.target_x
 
-        # Allow dragging the widget around your desktop
+        # Animation & State ("idle", "walking_in", "alert", "walking_out")
+        self.state = "idle"
+        self.walk_cycle = 0.0
+        self.facing = -1  # -1 = facing left (walking in), 1 = facing right (walking out)
+
+        self.root.geometry(f"{self.win_width}x{self.win_height}+{int(self.current_x)}+{self.y_pos}")
+
+        # Allow dragging anytime
         self.root.bind("<Button-1>", self.start_move)
         self.root.bind("<B1-Motion>", self.do_move)
 
         self.setup_ui()
         self.start_timer()
-        self.animate_character()
+        self.animation_loop()
 
     def start_move(self, event):
-        self.x = event.x
-        self.y = event.y
+        self.drag_x = event.x
+        self.drag_y = event.y
 
     def do_move(self, event):
-        deltax = event.x - self.x
-        deltay = event.y - self.y
-        x = self.root.winfo_x() + deltax
-        y = self.root.winfo_y() + deltay
-        self.root.geometry(f"+{x}+{y}")
+        dx = event.x - self.drag_x
+        dy = event.y - self.drag_y
+        self.current_x = self.root.winfo_x() + dx
+        self.y_pos = self.root.winfo_y() + dy
+        self.root.geometry(f"+{int(self.current_x)}+{int(self.y_pos)}")
 
     def setup_ui(self):
-        # Main container with subtle border
-        self.frame = tk.Frame(self.root, bg="#FFFFFF", highlightbackground="#CBD5E1", highlightthickness=2)
-        self.frame.pack(fill="both", expand=True)
+        # Main transparent container
+        self.container = tk.Frame(self.root, bg=self.transparent_color)
+        self.container.pack(fill="both", expand=True)
 
-        # Top Bar (Settings & Close)
-        top_bar = tk.Frame(self.frame, bg="#FFFFFF")
-        top_bar.pack(fill="x", padx=8, pady=(6, 0))
+        # Speech Bubble Card (hidden while walking, appears when stopped)
+        self.bubble_card = tk.Frame(
+            self.container, bg="#FFFFFF", highlightbackground="#0284C7", highlightthickness=2
+        )
+        
+        # Top mini-controls inside bubble
+        top_bar = tk.Frame(self.bubble_card, bg="#FFFFFF")
+        top_bar.pack(fill="x", padx=6, pady=(4, 0))
 
         self.interval_var = tk.StringVar(value="30m")
         interval_menu = ttk.Combobox(
-            top_bar, textvariable=self.interval_var, values=["30m", "1hr", "Test (5s)"], 
+            top_bar, textvariable=self.interval_var, values=["30m", "1hr", "Test (5s)"],
             width=8, state="readonly", font=("Segoe UI", 8)
         )
         interval_menu.pack(side="left")
         interval_menu.bind("<<ComboboxSelected>>", self.change_interval)
 
-        self.timer_label = tk.Label(top_bar, text="30:00", bg="#FFFFFF", fg="#64748B", font=("Segoe UI", 9, "bold"))
-        self.timer_label.pack(side="left", padx=10)
+        self.timer_label = tk.Label(top_bar, text="30:00", bg="#FFFFFF", fg="#64748B", font=("Segoe UI", 8, "bold"))
+        self.timer_label.pack(side="left", padx=8)
 
         close_btn = tk.Button(
-            top_bar, text="✕", bg="#FFFFFF", fg="#94A3B8", bd=0, 
-            font=("Segoe UI", 9, "bold"), cursor="hand2", command=self.root.destroy
+            top_bar, text="✕", bg="#FFFFFF", fg="#94A3B8", bd=0,
+            font=("Segoe UI", 8, "bold"), cursor="hand2", command=self.root.destroy
         )
         close_btn.pack(side="right")
 
-        # Speech Bubble (Text Cloud)
-        self.bubble_frame = tk.Frame(self.frame, bg="#E0F2FE", padx=10, pady=6)
-        self.bubble_frame.pack(fill="x", padx=15, pady=(8, 4))
-        
+        # Speech text
         self.speech_label = tk.Label(
-            self.bubble_frame, text="Staying hydrated! Next sip soon.", 
-            bg="#E0F2FE", fg="#0369A1", font=("Segoe UI", 9, "bold"), wraplength=240
+            self.bubble_card, text="💧 Time to drink water! Take a sip.",
+            bg="#FFFFFF", fg="#0F172A", font=("Segoe UI", 9, "bold"), wraplength=260, pady=6
         )
-        self.speech_label.pack()
+        self.speech_label.pack(padx=10)
 
-        # Character Canvas (Cute animated companion)
-        self.canvas = tk.Canvas(self.frame, width=100, height=90, bg="#FFFFFF", highlightthickness=0)
-        self.canvas.pack(pady=2)
-        self.draw_character(0)
-
-        # Action Buttons Frame (Hidden until reminder triggers)
-        self.btn_frame = tk.Frame(self.frame, bg="#FFFFFF")
-        
+        # Action Buttons
+        self.btn_frame = tk.Frame(self.bubble_card, bg="#FFFFFF")
         self.yes_btn = tk.Button(
-            self.btn_frame, text="💧 Yes, I drank!", bg="#0284C7", fg="#FFFFFF", 
-            font=("Segoe UI", 9, "bold"), bd=0, padx=10, pady=5, cursor="hand2",
+            self.btn_frame, text="💧 Yes, I drank!", bg="#0284C7", fg="#FFFFFF",
+            font=("Segoe UI", 8, "bold"), bd=0, padx=10, pady=4, cursor="hand2",
             command=self.confirm_drank
         )
-        self.yes_btn.pack(side="left", padx=5)
+        self.yes_btn.pack(side="left", padx=4)
 
         self.snooze_btn = tk.Button(
-            self.btn_frame, text="💤 Snooze 10m", bg="#E2E8F0", fg="#334155", 
-            font=("Segoe UI", 9), bd=0, padx=8, pady=5, cursor="hand2",
+            self.btn_frame, text="💤 Snooze 10m", bg="#E2E8F0", fg="#334155",
+            font=("Segoe UI", 8), bd=0, padx=8, pady=4, cursor="hand2",
             command=self.snooze_reminder
         )
-        self.snooze_btn.pack(side="left", padx=5)
+        self.snooze_btn.pack(side="left", padx=4)
 
-    def draw_character(self, offset_y):
+        # Show bubble initially so you can select 30m/1hr or Test
+        self.bubble_card.pack(fill="x", padx=10, pady=(5, 0))
+        self.speech_label.config(text="Select interval above. I'll walk in when it's time!")
+
+        # Transparent Canvas for the Walking Character
+        self.canvas = tk.Canvas(
+            self.container, width=120, height=115, bg=self.transparent_color, highlightthickness=0
+        )
+        self.canvas.pack(side="bottom", pady=2)
+
+    def draw_walking_character(self):
         self.canvas.delete("all")
-        # Cute Office Buddy (Suit + Hair + Friendly Face)
-        y = offset_y
-        # Body / Suit
-        self.canvas.create_oval(28, 52 + y, 72, 95 + y, fill="#1E293B", outline="")
-        self.canvas.create_polygon(44, 54 + y, 56, 54 + y, 50, 72 + y, fill="#FFFFFF") # Shirt collar
-        # Hair (back)
-        self.canvas.create_oval(26, 12 + y, 74, 62 + y, fill="#0F172A", outline="")
-        # Face
-        self.canvas.create_oval(32, 18 + y, 68, 54 + y, fill="#FDE68A", outline="")
-        # Eyes
-        self.canvas.create_oval(40, 32 + y, 44, 37 + y, fill="#0F172A", outline="")
-        self.canvas.create_oval(56, 32 + y, 60, 37 + y, fill="#0F172A", outline="")
-        # Smile
-        self.canvas.create_arc(45, 38 + y, 55, 46 + y, start=190, extent=160, style="arc", width=2, outline="#0F172A")
-        # Water Glass prop when alert is active
-        if self.is_popup_active:
-            self.canvas.create_rectangle(72, 42 + y, 86, 62 + y, fill="#38BDF8", outline="#0284C7", width=2)
+        cx = 60  # Center X of character on canvas
+        is_walking = self.state in ("walking_in", "walking_out")
+        
+        # Bobbing motion while walking vs gentle breathing while standing
+        if is_walking:
+            bob = -abs(math.sin(self.walk_cycle)) * 5
+            swing = math.sin(self.walk_cycle) * 14
+        else:
+            bob = math.sin(self.walk_cycle * 0.4) * 1.5
+            swing = 0
 
-    def animate_character(self):
-        # Gentle floating/bouncing animation
-        self.anim_step += 0.2
-        speed = 4 if self.is_popup_active else 1.5
-        offset = math.sin(self.anim_step) * speed
-        self.draw_character(offset)
-        self.root.after(50, self.animate_character)
+        # Shadow on the "floor" (taskbar)
+        self.canvas.create_oval(cx - 20, 104, cx + 20, 111, fill="#94A3B8", outline="")
+
+        # --- LEGS (Animated stride) ---
+        # Back Leg
+        self.canvas.create_line(
+            cx, 78 + bob, cx - swing, 102, width=7, fill="#0F172A", capstyle="round"
+        )
+        # Front Leg
+        self.canvas.create_line(
+            cx, 78 + bob, cx + swing, 102, width=7, fill="#334155", capstyle="round"
+        )
+
+        # --- BACK ARM ---
+        self.canvas.create_line(
+            cx, 54 + bob, cx + (swing * 0.8), 74 + bob, width=6, fill="#1E293B", capstyle="round"
+        )
+
+        # --- TORSO (Office Blazer) ---
+        self.canvas.create_polygon(
+            cx - 14, 48 + bob,
+            cx + 14, 48 + bob,
+            cx + 17, 80 + bob,
+            cx - 17, 80 + bob,
+            fill="#1E293B", outline="#0F172A"
+        )
+        # White inner shirt
+        self.canvas.create_polygon(
+            cx - 5, 48 + bob, cx + 5, 48 + bob, cx, 66 + bob, fill="#FFFFFF"
+        )
+
+        # --- HEAD & HAIR ---
+        # Back Hair
+        self.canvas.create_oval(cx - 21, 12 + bob, cx + 21, 52 + bob, fill="#0F172A", outline="")
+        # Face
+        self.canvas.create_oval(cx - 16, 16 + bob, cx + 16, 48 + bob, fill="#FDE68A", outline="")
+        
+        # Eyes (shift slightly toward walking direction)
+        eye_shift = self.facing * 4
+        self.canvas.create_oval(cx - 7 + eye_shift, 28 + bob, cx - 3 + eye_shift, 33 + bob, fill="#0F172A")
+        self.canvas.create_oval(cx + 3 + eye_shift, 28 + bob, cx + 7 + eye_shift, 33 + bob, fill="#0F172A")
+        
+        # Smile
+        self.canvas.create_arc(
+            cx - 5 + eye_shift, 34 + bob, cx + 5 + eye_shift, 41 + bob,
+            start=190, extent=160, style="arc", width=2, outline="#0F172A"
+        )
+
+        # --- FRONT ARM (Holds Water Glass when alert is active!) ---
+        if self.state == "alert":
+            # Raised arm holding glass
+            self.canvas.create_line(
+                cx, 54 + bob, cx - 18, 62 + bob, width=6, fill="#334155", capstyle="round"
+            )
+            # Glass of water
+            self.canvas.create_rectangle(
+                cx - 26, 46 + bob, cx - 14, 64 + bob, fill="#38BDF8", outline="#0284C7", width=2
+            )
+        else:
+            self.canvas.create_line(
+                cx, 54 + bob, cx - (swing * 0.8), 74 + bob, width=6, fill="#334155", capstyle="round"
+            )
+
+    def animation_loop(self):
+        if self.state == "walking_in":
+            self.walk_cycle += 0.35
+            self.current_x -= 4.5  # Walk speed (pixels per frame)
+            if self.current_x <= self.target_x:
+                self.current_x = self.target_x
+                self.arrive_at_desk()
+            self.root.geometry(f"+{int(self.current_x)}+{int(self.y_pos)}")
+
+        elif self.state == "walking_out":
+            self.walk_cycle += 0.35
+            self.current_x += 5.0  # Walk back off-screen
+            if self.current_x >= self.offscreen_x:
+                self.current_x = self.offscreen_x
+                self.state = "hidden"
+                self.root.withdraw()  # Hide completely until next reminder
+            self.root.geometry(f"+{int(self.current_x)}+{int(self.y_pos)}")
+
+        elif self.state in ("idle", "alert"):
+            self.walk_cycle += 0.15
+
+        if self.state != "hidden":
+            self.draw_walking_character()
+
+        self.root.after(30, self.animation_loop)
 
     def change_interval(self, event=None):
         choice = self.interval_var.get()
@@ -141,8 +237,8 @@ class WaterReminderApp:
         elif choice == "1hr":
             self.interval_seconds = 60 * 60
         else:
-            self.interval_seconds = 5  # Quick test mode
-        self.reset_to_idle()
+            self.interval_seconds = 5  # Quick 5-second test
+        self.start_walk_out(self.interval_seconds)
 
     def start_timer(self):
         if self.timer_id:
@@ -157,47 +253,41 @@ class WaterReminderApp:
             self.remaining_seconds -= 1
             self.timer_id = self.root.after(1000, self.update_countdown)
         else:
-            self.trigger_alert()
+            self.begin_walk_in()
 
-    def trigger_alert(self):
-        self.is_popup_active = True
-        self.root.deiconify()  # Bring back to screen if minimized/hidden
+    def begin_walk_in(self):
+        # Position off the right edge of screen and walk in!
+        self.current_x = self.offscreen_x
+        self.facing = -1
+        self.state = "walking_in"
+        self.bubble_card.pack_forget()  # Hide bubble while walking
+        self.root.geometry(f"+{int(self.current_x)}+{int(self.y_pos)}")
+        self.root.deiconify()
         self.root.lift()
-        self.root.bell()       # Gentle system chime
-        
-        self.bubble_frame.config(bg="#FEF08A")
-        self.speech_label.config(
-            text="💧 Time to drink water! Take a quick sip.", 
-            bg="#FEF08A", fg="#854D0E"
-        )
-        self.btn_frame.pack(pady=(4, 8))
+
+    def arrive_at_desk(self):
+        self.state = "alert"
+        self.facing = -1
+        self.root.bell()
+        self.speech_label.config(text="💧 Hey! Time to drink some water.")
+        self.bubble_card.pack(fill="x", padx=10, pady=(5, 0))
+        self.btn_frame.pack(pady=(0, 8))
 
     def confirm_drank(self):
-        self.reset_to_idle()
+        self.start_walk_out(self.interval_seconds)
 
     def snooze_reminder(self):
-        self.is_popup_active = False
-        self.btn_frame.pack_forget()
-        self.remaining_seconds = self.snooze_seconds
-        self.bubble_frame.config(bg="#E0F2FE")
-        self.speech_label.config(
-            text="Snoozed for 10 mins. I'll remind you!", 
-            bg="#E0F2FE", fg="#0369A1"
-        )
-        self.start_timer()
+        self.start_walk_out(self.snooze_seconds)
 
-    def reset_to_idle(self):
-        self.is_popup_active = False
+    def start_walk_out(self, next_wait_seconds):
         self.btn_frame.pack_forget()
-        self.remaining_seconds = self.interval_seconds
-        self.bubble_frame.config(bg="#E0F2FE")
-        self.speech_label.config(
-            text="Great job! Next water break soon.", 
-            bg="#E0F2FE", fg="#0369A1"
-        )
+        self.bubble_card.pack_forget()
+        self.facing = 1  # Turn around to walk off-screen
+        self.state = "walking_out"
+        self.remaining_seconds = next_wait_seconds
         self.start_timer()
 
 if __name__ == "__main__":
     root = tk.Tk()
-    app = WaterReminderApp(root)
+    app = WalkingWaterBuddy(root)
     root.mainloop()
