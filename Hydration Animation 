@@ -552,3 +552,281 @@ if __name__ == "__main__":
     app = WalkingWaterBuddy(root)
     root.mainloop()
 
+
+
+--------------
+
+import tkinter as tk
+from tkinter import ttk
+import math
+import os
+
+class WalkingWaterBuddy:
+    def __init__(self, root):
+        self.root = root
+        self.root.title("Walking Hydration Buddy")
+        
+        # Transparent background setup
+        self.transparent_color = "#abcdef"
+        self.root.overrideredirect(True)
+        self.root.attributes("-topmost", True)
+        self.root.configure(bg=self.transparent_color)
+        try:
+            self.root.attributes("-transparentcolor", self.transparent_color)
+        except tk.TclError:
+            try:
+                self.root.wm_attributes("-transparent", True)
+            except tk.TclError:
+                pass
+
+        # Timers (in seconds)
+        self.interval_seconds = 30 * 60  # Default 30 mins
+        self.snooze_seconds = 10 * 60    # 10 mins snooze
+        self.remaining_seconds = self.interval_seconds
+        self.timer_id = None
+
+        # Screen & Movement Coordinates
+        self.win_width = 320
+        self.win_height = 270
+        self.screen_w = self.root.winfo_screenwidth()
+        self.screen_h = self.root.winfo_screenheight()
+        
+        self.y_pos = self.screen_h - self.win_height - 45  # Just above taskbar
+        self.offscreen_x = self.screen_w + 10              # Hidden off right edge
+        self.target_x = self.screen_w - self.win_width - 30 # Resting spot
+        self.current_x = self.target_x
+
+        # Animation & State ("idle", "walking_in", "alert", "walking_out")
+        self.state = "idle"
+        self.walk_cycle = 0.0
+        self.facing = -1  # -1 = facing left (walking in), 1 = facing right (walking out)
+
+        # Load custom character image using built-in Tkinter PhotoImage (No Pillow needed!)
+        self.load_character_sprites("buddy.png")
+
+        self.root.geometry(f"{self.win_width}x{self.win_height}+{int(self.current_x)}+{self.y_pos}")
+
+        # Allow dragging anytime
+        self.root.bind("<Button-1>", self.start_move)
+        self.root.bind("<B1-Motion>", self.do_move)
+
+        self.setup_ui()
+        self.start_timer()
+        self.animation_loop()
+
+    def load_character_sprites(self, image_path):
+        self.has_sprite = False
+        if os.path.exists(image_path):
+            raw_img = tk.PhotoImage(file=image_path)
+            
+            # Automatically scale down large images to roughly ~125px tall
+            target_height = 125
+            if raw_img.height() > target_height:
+                scale_factor = max(1, round(raw_img.height() / target_height))
+                raw_img = raw_img.subsample(scale_factor, scale_factor)
+            
+            self.sprite_left = raw_img
+            # Create mirrored right-facing sprite natively without Pillow
+            self.sprite_right = self.mirror_photoimage(raw_img)
+            self.has_sprite = True
+
+    def mirror_photoimage(self, img):
+        w, h = img.width(), img.height()
+        mirrored = tk.PhotoImage(width=w, height=h)
+        for y in range(h):
+            # Grab each row of pixels and reverse it horizontally
+            row_colors = [img.get(x, y) for x in range(w)]
+            row_colors.reverse()
+            formatted_row = "{" + " ".join(f"#{r:02x}{g:02x}{b:02x}" for r, g, b in row_colors) + "}"
+            mirrored.put(formatted_row, to=(0, y))
+            # Preserve transparency from original image
+            for x in range(w):
+                if img.transparency_get(x, y):
+                    mirrored.transparency_set(w - 1 - x, y, True)
+        return mirrored
+
+    def start_move(self, event):
+        self.drag_x = event.x
+        self.drag_y = event.y
+
+    def do_move(self, event):
+        dx = event.x - self.drag_x
+        dy = event.y - self.drag_y
+        self.current_x = self.root.winfo_x() + dx
+        self.y_pos = self.root.winfo_y() + dy
+        self.root.geometry(f"+{int(self.current_x)}+{int(self.y_pos)}")
+
+    def setup_ui(self):
+        # Main transparent container
+        self.container = tk.Frame(self.root, bg=self.transparent_color)
+        self.container.pack(fill="both", expand=True)
+
+        # Speech Bubble / Chat Head Card
+        self.bubble_card = tk.Frame(
+            self.container, bg="#FFFFFF", highlightbackground="#0284C7", highlightthickness=2
+        )
+        
+        # Top mini-controls inside chat head
+        top_bar = tk.Frame(self.bubble_card, bg="#FFFFFF")
+        top_bar.pack(fill="x", padx=6, pady=(4, 0))
+
+        self.interval_var = tk.StringVar(value="30m")
+        interval_menu = ttk.Combobox(
+            top_bar, textvariable=self.interval_var, values=["30m", "1hr", "Test (5s)"],
+            width=8, state="readonly", font=("Segoe UI", 8)
+        )
+        interval_menu.pack(side="left")
+        interval_menu.bind("<<ComboboxSelected>>", self.change_interval)
+
+        self.timer_label = tk.Label(top_bar, text="30:00", bg="#FFFFFF", fg="#64748B", font=("Segoe UI", 8, "bold"))
+        self.timer_label.pack(side="left", padx=8)
+
+        close_btn = tk.Button(
+            top_bar, text="✕", bg="#FFFFFF", fg="#94A3B8", bd=0,
+            font=("Segoe UI", 8, "bold"), cursor="hand2", command=self.root.destroy
+        )
+        close_btn.pack(side="right")
+
+        # Speech text
+        self.speech_label = tk.Label(
+            self.bubble_card, text="💧 Drink some water!",
+            bg="#FFFFFF", fg="#0F172A", font=("Segoe UI", 9, "bold"), wraplength=260, pady=6
+        )
+        self.speech_label.pack(padx=10)
+
+        # Action Buttons
+        self.btn_frame = tk.Frame(self.bubble_card, bg="#FFFFFF")
+        self.yes_btn = tk.Button(
+            self.btn_frame, text="💧 Yes, I drank!", bg="#0284C7", fg="#FFFFFF",
+            font=("Segoe UI", 8, "bold"), bd=0, padx=10, pady=4, cursor="hand2",
+            command=self.confirm_drank
+        )
+        self.yes_btn.pack(side="left", padx=4)
+
+        self.snooze_btn = tk.Button(
+            self.btn_frame, text="💤 Snooze 10m", bg="#E2E8F0", fg="#334155",
+            font=("Segoe UI", 8), bd=0, padx=8, pady=4, cursor="hand2",
+            command=self.snooze_reminder
+        )
+        self.snooze_btn.pack(side="left", padx=4)
+
+        # Show chat head initially so you can select interval or Test
+        self.bubble_card.pack(fill="x", padx=10, pady=(5, 0))
+        self.speech_label.config(text="Select timer above. I'll walk in when it's time!")
+
+        # Transparent Canvas for the Walking Character
+        self.canvas = tk.Canvas(
+            self.container, width=150, height=145, bg=self.transparent_color, highlightthickness=0
+        )
+        self.canvas.pack(side="bottom", pady=2)
+
+    def draw_walking_character(self):
+        self.canvas.delete("all")
+        cx, cy = 75, 76
+        is_walking = self.state in ("walking_in", "walking_out")
+        
+        if is_walking:
+            # Step bounce + slight horizontal sway while walking
+            bob = -abs(math.sin(self.walk_cycle)) * 8
+            sway = math.sin(self.walk_cycle) * 3
+        else:
+            # Gentle breathing bob while standing
+            bob = math.sin(self.walk_cycle * 0.4) * 2
+            sway = 0
+
+        if self.has_sprite:
+            sprite = self.sprite_left if self.facing == -1 else self.sprite_right
+            self.canvas.create_image(cx + sway, cy + bob, image=sprite)
+        else:
+            self.canvas.create_text(
+                cx, cy, text="Save image as\nbuddy.png", fill="#0284C7", font=("Segoe UI", 9, "bold")
+            )
+
+    def animation_loop(self):
+        if self.state == "walking_in":
+            self.walk_cycle += 0.35
+            self.current_x -= 4.5
+            if self.current_x <= self.target_x:
+                self.current_x = self.target_x
+                self.arrive_at_desk()
+            self.root.geometry(f"+{int(self.current_x)}+{int(self.y_pos)}")
+
+        elif self.state == "walking_out":
+            self.walk_cycle += 0.35
+            self.current_x += 5.0
+            if self.current_x >= self.offscreen_x:
+                self.current_x = self.offscreen_x
+                self.state = "hidden"
+                self.root.withdraw()
+            self.root.geometry(f"+{int(self.current_x)}+{int(self.y_pos)}")
+
+        elif self.state in ("idle", "alert"):
+            self.walk_cycle += 0.15
+
+        if self.state != "hidden":
+            self.draw_walking_character()
+
+        self.root.after(30, self.animation_loop)
+
+    def change_interval(self, event=None):
+        choice = self.interval_var.get()
+        if choice == "30m":
+            self.interval_seconds = 30 * 60
+        elif choice == "1hr":
+            self.interval_seconds = 60 * 60
+        else:
+            self.interval_seconds = 5
+        self.start_walk_out(self.interval_seconds)
+
+    def start_timer(self):
+        if self.timer_id:
+            self.root.after_cancel(self.timer_id)
+        self.update_countdown()
+
+    def update_countdown(self):
+        mins, secs = divmod(self.remaining_seconds, 60)
+        self.timer_label.config(text=f"{mins:02d}:{secs:02d}")
+
+        if self.remaining_seconds > 0:
+            self.remaining_seconds -= 1
+            self.timer_id = self.root.after(1000, self.update_countdown)
+        else:
+            self.begin_walk_in()
+
+    def begin_walk_in(self):
+        self.current_x = self.offscreen_x
+        self.facing = -1
+        self.state = "walking_in"
+        self.bubble_card.pack_forget()
+        self.root.geometry(f"+{int(self.current_x)}+{int(self.y_pos)}")
+        self.root.deiconify()
+        self.root.lift()
+
+    def arrive_at_desk(self):
+        self.state = "alert"
+        self.facing = -1
+        self.root.bell()
+        self.speech_label.config(text="💧 Hey! Drink some water.")
+        self.bubble_card.pack(fill="x", padx=10, pady=(5, 0))
+        self.btn_frame.pack(pady=(0, 8))
+
+    def confirm_drank(self):
+        self.start_walk_out(self.interval_seconds)
+
+    def snooze_reminder(self):
+        self.start_walk_out(self.snooze_seconds)
+
+    def start_walk_out(self, next_wait_seconds):
+        self.btn_frame.pack_forget()
+        self.bubble_card.pack_forget()
+        self.facing = 1
+        self.state = "walking_out"
+        self.remaining_seconds = next_wait_seconds
+        self.start_timer()
+
+if __name__ == "__main__":
+    root = tk.Tk()
+    app = WalkingWaterBuddy(root)
+    root.mainloop()
+
+
