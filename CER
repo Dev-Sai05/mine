@@ -194,4 +194,208 @@
 /* Location:              E:\Ganesh\Bancs\BancsRequest.jar!\com\sbi\tc\\utils\SBISFTP.class
  * Java compiler version: 8 (52.0)
  * JD-Core Version:       1.1.3
+
+
+
+
  */
+
+
+
+
+--------
+
+
+package com.sbi.tcs.utils;
+
+import java.io.FileInputStream;
+import java.io.FileNotFoundException;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.security.InvalidAlgorithmParameterException;
+import java.security.InvalidKeyException;
+import java.security.KeyStore;
+import java.security.KeyStoreException;
+import java.security.NoSuchAlgorithmException;
+import java.security.PublicKey;
+import java.security.Security;
+import java.security.UnrecoverableKeyException;
+import java.security.cert.CertificateException;
+import java.security.cert.CertificateFactory;
+import java.security.cert.X509Certificate;
+import java.security.interfaces.RSAPrivateKey;
+import java.security.spec.InvalidKeySpecException;
+import java.security.spec.InvalidParameterSpecException;
+import java.security.spec.MGF1ParameterSpec;
+import java.util.Arrays;
+import java.util.Base64;
+import javax.crypto.BadPaddingException;
+import javax.crypto.Cipher;
+import javax.crypto.IllegalBlockSizeException;
+import javax.crypto.NoSuchPaddingException;
+import javax.crypto.spec.GCMParameterSpec;
+import javax.crypto.spec.IvParameterSpec;
+import javax.crypto.spec.OAEPParameterSpec;
+import javax.crypto.spec.PSource;
+import javax.crypto.spec.SecretKeySpec;
+import org.apache.commons.codec.DecoderException;
+import org.apache.commons.lang.RandomStringUtils;
+import org.bouncycastle.jce.provider.BouncyCastleProvider;
+
+public class SBISFTP {
+
+    static {
+        Security.addProvider(new BouncyCastleProvider());
+    }
+
+    public static String randomKey = RandomStringUtils.randomAlphanumeric(32);
+    private static byte[] key = randomKey.getBytes();
+    public static final int GCM_TAG_LENGTH = 32;
+
+    public static String clientEncryptData(String filePathCrt)
+            throws InvalidParameterSpecException, NoSuchAlgorithmException, DecoderException, IOException {
+        System.out.println("RandomKey before Encrypting>>>>>>>>>>>> " + randomKey);
+        return encryptWithPublicKeyUsingX509(filePathCrt, randomKey);
+    }
+
+    public static String encryptWithPublicKeyUsingX509(String filename, String data) throws IOException {
+        String ret = null;
+        Cipher cipher = null;
+        OAEPParameterSpec oaep = null;
+
+        try {
+            // Updated from SHA-256 to SHA-1 OAEP padding
+            cipher = Cipher.getInstance("RSA/ECB/OAEPWithSHA-1AndMGF1Padding");
+            oaep = new OAEPParameterSpec(
+                    "SHA-1",
+                    "MGF1",
+                    MGF1ParameterSpec.SHA1,
+                    PSource.PSpecified.DEFAULT
+            );
+        } catch (NoSuchAlgorithmException | NoSuchPaddingException e1) {
+            System.out.println("Start encryptWithPublicKeyUsingX509:::  " + e1);
+            e1.printStackTrace();
+        }
+
+        try (FileInputStream fm = new FileInputStream(filename)) {
+            CertificateFactory f = CertificateFactory.getInstance("X.509");
+            X509Certificate cert = (X509Certificate) f.generateCertificate(fm);
+
+            PublicKey publickey = cert.getPublicKey();
+            cipher.init(Cipher.ENCRYPT_MODE, publickey, oaep);
+            byte[] encryptedData = cipher.doFinal(data.getBytes(StandardCharsets.UTF_8));
+            ret = Base64.getEncoder().encodeToString(encryptedData);
+        } catch (Exception e) {
+            System.out.println("encryptWithPublicKeyUsingX509:::  " + e);
+            e.printStackTrace();
+        }
+
+        return ret;
+    }
+
+    public static String encryptUsingAES(String request)
+            throws NoSuchAlgorithmException, NoSuchPaddingException, InvalidKeyException,
+                   InvalidAlgorithmParameterException, IllegalStateException,
+                   IllegalBlockSizeException, BadPaddingException, IOException {
+        byte[] IVKey = Arrays.copyOfRange(randomKey.getBytes(), 0, 16);
+        System.out.println("key is::::" + randomKey);
+
+        try {
+            SecretKeySpec skeySpec = new SecretKeySpec(randomKey.getBytes(StandardCharsets.UTF_8), "AES");
+            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+            GCMParameterSpec gcmParameterSpec = new GCMParameterSpec(128, IVKey);
+            cipher.init(Cipher.ENCRYPT_MODE, skeySpec, gcmParameterSpec);
+            byte[] encrypted = cipher.doFinal(request.getBytes(StandardCharsets.UTF_8));
+
+            return Base64.getEncoder().encodeToString(encrypted);
+        } catch (Exception e) {
+            e.printStackTrace();
+            System.out.println("encryptUsingAES:::: " + e);
+            return null;
+        }
+    }
+
+    public static String decryptResponse(String decAccessToken, String encryptedResponse)
+            throws NoSuchAlgorithmException, NoSuchPaddingException, InvalidKeyException,
+                   InvalidAlgorithmParameterException, IllegalStateException,
+                   IllegalBlockSizeException, BadPaddingException, IOException {
+        try {
+            byte[] IVKey = Arrays.copyOfRange(decAccessToken.getBytes(), 0, 16);
+
+            SecretKeySpec skeySpec = new SecretKeySpec(decAccessToken.getBytes(StandardCharsets.UTF_8), "AES");
+            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+            GCMParameterSpec gcmParameterSpec = new GCMParameterSpec(128, IVKey);
+
+            cipher.init(Cipher.DECRYPT_MODE, skeySpec, gcmParameterSpec);
+
+            byte[] original = cipher.doFinal(Base64.getDecoder().decode(encryptedResponse.getBytes(StandardCharsets.UTF_8)));
+            return new String(original, StandardCharsets.UTF_8);
+        } catch (Exception e) {
+            e.printStackTrace();
+            return null;
+        }
+    }
+
+    public static byte[] clientDecryptData(String clientAccessToken, String filePath)
+            throws InvalidParameterSpecException, NoSuchAlgorithmException, InvalidKeyException,
+                   InvalidKeySpecException, NoSuchPaddingException, IllegalBlockSizeException,
+                   BadPaddingException, IOException, DecoderException,
+                   InvalidAlgorithmParameterException, IllegalStateException {
+        return decryptWithPrivateKey(clientAccessToken, filePath);
+    }
+
+    public static byte[] decryptWithPrivateKey(String AccessToken, String filePath)
+            throws NoSuchAlgorithmException, NoSuchPaddingException, InvalidKeyException,
+                   InvalidAlgorithmParameterException, IllegalStateException,
+                   IllegalBlockSizeException, BadPaddingException, IOException {
+        SecretKeySpec skeySpec = new SecretKeySpec(AccessToken.getBytes(StandardCharsets.UTF_8), "AES");
+        Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+        GCMParameterSpec gcmParameterSpec = new GCMParameterSpec(128, new byte[12]);
+        cipher.init(Cipher.DECRYPT_MODE, skeySpec, gcmParameterSpec);
+
+        return cipher.doFinal(Base64.getDecoder().decode(filePath.getBytes(StandardCharsets.UTF_8)));
+    }
+
+    public static String encryptUsingAES(String request, String aeskey)
+            throws NoSuchAlgorithmException, NoSuchPaddingException, InvalidKeyException,
+                   InvalidAlgorithmParameterException, IllegalStateException,
+                   IllegalBlockSizeException, BadPaddingException, IOException {
+        byte[] IVKey = Arrays.copyOfRange(aeskey.getBytes(), 0, 16);
+        IvParameterSpec iv = new IvParameterSpec(IVKey);
+        try {
+            SecretKeySpec skeySpec = new SecretKeySpec(aeskey.getBytes(), "AES");
+            Cipher cipher = Cipher.getInstance("AES/CBC/PKCS5PADDING");
+            cipher.init(Cipher.ENCRYPT_MODE, skeySpec, iv);
+            byte[] encrypted = cipher.doFinal(request.getBytes(StandardCharsets.UTF_8));
+            return Base64.getEncoder().encodeToString(encrypted);
+        } catch (Exception e) {
+            e.printStackTrace();
+            return null;
+        }
+    }
+
+    public static String decryptResponse(String encryptedResponse)
+            throws NoSuchAlgorithmException, NoSuchPaddingException, InvalidKeyException,
+                   InvalidAlgorithmParameterException, IllegalStateException,
+                   IllegalBlockSizeException, BadPaddingException, IOException {
+        byte[] IVKey = Arrays.copyOfRange(key, 0, 16);
+        IvParameterSpec iv = new IvParameterSpec(IVKey);
+        SecretKeySpec skeySpec = new SecretKeySpec(key, "AES");
+        Cipher cipher = Cipher.getInstance("AES/CBC/PKCS5PADDING");
+        cipher.init(Cipher.DECRYPT_MODE, skeySpec, iv);
+        byte[] original = cipher.doFinal(Base64.getDecoder().decode(encryptedResponse.getBytes()));
+        return new String(original);
+    }
+
+    public static RSAPrivateKey getPrivateKey(String filePath, String keystorePassword, String alias)
+            throws KeyStoreException, NoSuchAlgorithmException, CertificateException,
+                   FileNotFoundException, IOException, UnrecoverableKeyException {
+        // Use "PKCS12" for .pfx / .pkcs12 files (or "JKS" for .jks)
+        KeyStore ks = KeyStore.getInstance("PKCS12");
+        try (FileInputStream fis = new FileInputStream(filePath)) {
+            ks.load(fis, keystorePassword.toCharArray());
+        }
+        return (RSAPrivateKey) ks.getKey(alias, keystorePassword.toCharArray());
+    }
+}
+
