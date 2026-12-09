@@ -97,3 +97,292 @@ public class SendRequest_CDSM_Enq {
 	}
 
 }
+
+
+
+
+
+package com.sbi.tcs.main;
+
+import java.awt.BorderLayout;
+import java.awt.CardLayout;
+import java.awt.FlowLayout;
+import java.awt.GridBagConstraints;
+import java.awt.GridBagLayout;
+import java.awt.Insets;
+import java.io.File;
+import java.util.prefs.Preferences;
+
+import javax.swing.BorderFactory;
+import javax.swing.JButton;
+import javax.swing.JComboBox;
+import javax.swing.JFileChooser;
+import javax.swing.JFrame;
+import javax.swing.JLabel;
+import javax.swing.JOptionPane;
+import javax.swing.JPanel;
+import javax.swing.JScrollPane;
+import javax.swing.JTextArea;
+import javax.swing.JTextField;
+import javax.swing.SwingUtilities;
+
+import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
+import com.sbi.tcs.bean.EncRequestBean;
+import com.sbi.tcs.bean.NBC_RequestBean_CDSM_Enq;
+import com.sbi.tcs.utils.AccessToken;
+import com.sbi.tcs.utils.EncDec;
+import com.sbi.tcs.utils.SigningRequestNBC;
+
+public class RequestEncryptorUI extends JFrame {
+
+    // Preferences to keep Public/Private key paths fixed until changed
+    private static final Preferences prefs = Preferences.userNodeForPackage(RequestEncryptorUI.class);
+    private static final String PREF_PUBLIC_KEY = "publicKeyPath";
+    private static final String PREF_PRIVATE_KEY = "privateKeyPath";
+
+    private String publicKeyPath;
+    private String privateKeyPath;
+
+    private JLabel lblPublicKeyStatus;
+    private JLabel lblPrivateKeyStatus;
+
+    private JComboBox<String> cmbServices;
+    private JPanel dynamicFieldsPanel;
+    private CardLayout cardLayout;
+
+    // Fields for CDSM_Enq
+    private JTextField txtReqRefNo;
+    private JTextField txtSourceId;
+    private JTextField txtAccountNo;
+    private JTextField txtFinancialYear;
+
+    // Fields for an example second service (you can add more)
+    private JTextField txtOtherReqRefNo;
+    private JTextField txtOtherSourceId;
+    private JTextField txtOtherParam;
+
+    // Output components
+    private JTextArea txtAccessToken;
+    private JTextArea txtEncryptedRequest;
+
+    public RequestEncryptorUI() {
+        setTitle("SBI Request Encryptor");
+        setSize(700, 620);
+        setDefaultCloseOperation(JFrame.EXIT_ON_CLOSE);
+        setLocationRelativeTo(null);
+        setLayout(new BorderLayout(10, 10));
+
+        // Load saved key paths (or fallback to your defaults)
+        publicKeyPath = prefs.get(PREF_PUBLIC_KEY, "D:\\Certificates_path_bkp\\Mobile_publicKey.cer");
+        privateKeyPath = prefs.get(PREF_PRIVATE_KEY, "D:\\Certificates_path_bkp\\key.pkcs12");
+
+        initComponents();
+    }
+
+    private void initComponents() {
+        // ================= TOP PANEL: KEYS & SERVICES =================
+        JPanel topPanel = new JPanel(new GridBagLayout());
+        topPanel.setBorder(BorderFactory.createTitledBorder("Configuration"));
+        GridBagConstraints gbc = new GridBagConstraints();
+        gbc.insets = new Insets(5, 5, 5, 5);
+        gbc.fill = GridBagConstraints.HORIZONTAL;
+
+        // Public Key Button & Status
+        JButton btnPublicKey = new JButton("Public Key");
+        lblPublicKeyStatus = new JLabel(getFileName(publicKeyPath));
+        btnPublicKey.addActionListener(e -> selectKeyFile(true));
+
+        gbc.gridx = 0; gbc.gridy = 0;
+        topPanel.add(btnPublicKey, gbc);
+        gbc.gridx = 1; gbc.gridy = 0; gbc.weightx = 1.0;
+        topPanel.add(lblPublicKeyStatus, gbc);
+
+        // Private Key Button & Status
+        JButton btnPrivateKey = new JButton("Private Key");
+        lblPrivateKeyStatus = new JLabel(getFileName(privateKeyPath));
+        btnPrivateKey.addActionListener(e -> selectKeyFile(false));
+
+        gbc.gridx = 2; gbc.gridy = 0; gbc.weightx = 0;
+        topPanel.add(btnPrivateKey, gbc);
+        gbc.gridx = 3; gbc.gridy = 0; gbc.weightx = 1.0;
+        topPanel.add(lblPrivateKeyStatus, gbc);
+
+        // Services Dropdown
+        gbc.gridx = 0; gbc.gridy = 1; gbc.weightx = 0;
+        topPanel.add(new JLabel("Services:"), gbc);
+
+        String[] services = { "CDSM_Enq", "Other_Service_Example" };
+        cmbServices = new JComboBox<>(services);
+        gbc.gridx = 1; gbc.gridy = 1; gbc.gridwidth = 3;
+        topPanel.add(cmbServices, gbc);
+
+        add(topPanel, BorderLayout.NORTH);
+
+        // ================= CENTER PANEL: DYNAMIC INPUTS & BUTTON =================
+        JPanel centerContainer = new JPanel(new BorderLayout(5, 5));
+        centerContainer.setBorder(BorderFactory.createTitledBorder("Request Parameters"));
+
+        cardLayout = new CardLayout();
+        dynamicFieldsPanel = new JPanel(cardLayout);
+
+        // Panel 1: CDSM_Enq Fields
+        JPanel cdsmPanel = new JPanel(new GridBagLayout());
+        txtReqRefNo = new JTextField(20);
+        txtSourceId = new JTextField(20);
+        txtAccountNo = new JTextField(20);
+        txtFinancialYear = new JTextField(20);
+
+        addFormField(cdsmPanel, "Request Reference Number:", txtReqRefNo, 0);
+        addFormField(cdsmPanel, "Source ID:", txtSourceId, 1);
+        addFormField(cdsmPanel, "Account Number:", txtAccountNo, 2);
+        addFormField(cdsmPanel, "Financial Year:", txtFinancialYear, 3);
+
+        // Panel 2: Example Second Service Fields
+        JPanel otherPanel = new JPanel(new GridBagLayout());
+        txtOtherReqRefNo = new JTextField(20);
+        txtOtherSourceId = new JTextField(20);
+        txtOtherParam = new JTextField(20);
+
+        addFormField(otherPanel, "Request Reference Number:", txtOtherReqRefNo, 0);
+        addFormField(otherPanel, "Source ID:", txtOtherSourceId, 1);
+        addFormField(otherPanel, "Customer ID / Other:", txtOtherParam, 2);
+
+        dynamicFieldsPanel.add(cdsmPanel, "CDSM_Enq");
+        dynamicFieldsPanel.add(otherPanel, "Other_Service_Example");
+
+        // Switch form fields when dropdown changes
+        cmbServices.addActionListener(e -> {
+            String selected = (String) cmbServices.getSelectedItem();
+            cardLayout.show(dynamicFieldsPanel, selected);
+        });
+
+        centerContainer.add(dynamicFieldsPanel, BorderLayout.CENTER);
+
+        // Encrypt Button
+        JPanel buttonPanel = new JPanel(new FlowLayout(FlowLayout.CENTER));
+        JButton btnEncrypt = new JButton("Encrypt");
+        btnEncrypt.addActionListener(e -> performEncryption());
+        buttonPanel.add(btnEncrypt);
+
+        centerContainer.add(buttonPanel, BorderLayout.SOUTH);
+        add(centerContainer, BorderLayout.CENTER);
+
+        // ================= BOTTOM PANEL: RESPONSE OUTPUT =================
+        JPanel bottomPanel = new JPanel(new GridBagLayout());
+        bottomPanel.setBorder(BorderFactory.createTitledBorder("Response"));
+        GridBagConstraints bgbc = new GridBagConstraints();
+        bgbc.insets = new Insets(5, 5, 5, 5);
+        bgbc.fill = GridBagConstraints.BOTH;
+
+        // Access Token Output
+        bgbc.gridx = 0; bgbc.gridy = 0; bgbc.weightx = 0; bgbc.weighty = 0;
+        bottomPanel.add(new JLabel("Access Token:"), bgbc);
+
+        txtAccessToken = new JTextArea(3, 40);
+        txtAccessToken.setLineWrap(true);
+        txtAccessToken.setWrapStyleWord(true);
+        txtAccessToken.setEditable(false);
+        bgbc.gridx = 1; bgbc.gridy = 0; bgbc.weightx = 1.0; bgbc.weighty = 0.3;
+        bottomPanel.add(new JScrollPane(txtAccessToken), bgbc);
+
+        // Encrypted Request Output
+        bgbc.gridx = 0; bgbc.gridy = 1; bgbc.weightx = 0; bgbc.weighty = 0;
+        bottomPanel.add(new JLabel("Encrypted Request:"), bgbc);
+
+        txtEncryptedRequest = new JTextArea(6, 40);
+        txtEncryptedRequest.setLineWrap(true);
+        txtEncryptedRequest.setWrapStyleWord(true);
+        txtEncryptedRequest.setEditable(false);
+        bgbc.gridx = 1; bgbc.gridy = 1; bgbc.weightx = 1.0; bgbc.weighty = 0.7;
+        bottomPanel.add(new JScrollPane(txtEncryptedRequest), bgbc);
+
+        add(bottomPanel, BorderLayout.SOUTH);
+    }
+
+    private void addFormField(JPanel panel, String labelText, JTextField textField, int row) {
+        GridBagConstraints gbc = new GridBagConstraints();
+        gbc.insets = new Insets(5, 10, 5, 10);
+        gbc.fill = GridBagConstraints.HORIZONTAL;
+
+        gbc.gridx = 0; gbc.gridy = row; gbc.weightx = 0.2;
+        panel.add(new JLabel(labelText), gbc);
+
+        gbc.gridx = 1; gbc.gridy = row; gbc.weightx = 0.8;
+        panel.add(textField, gbc);
+    }
+
+    private void selectKeyFile(boolean isPublic) {
+        JFileChooser fileChooser = new JFileChooser();
+        int result = fileChooser.showOpenDialog(this);
+        if (result == JFileChooser.APPROVE_OPTION) {
+            File selectedFile = fileChooser.getSelectedFile();
+            if (isPublic) {
+                publicKeyPath = selectedFile.getAbsolutePath();
+                prefs.put(PREF_PUBLIC_KEY, publicKeyPath);
+                lblPublicKeyStatus.setText(selectedFile.getName());
+            } else {
+                privateKeyPath = selectedFile.getAbsolutePath();
+                prefs.put(PREF_PRIVATE_KEY, privateKeyPath);
+                lblPrivateKeyStatus.setText(selectedFile.getName());
+            }
+        }
+    }
+
+    private String getFileName(String fullPath) {
+        if (fullPath == null || fullPath.isEmpty()) return "Not loaded";
+        return new File(fullPath).getName();
+    }
+
+    private void performEncryption() {
+        try {
+            String selectedService = (String) cmbServices.getSelectedItem();
+            Gson gson = new GsonBuilder().disableHtmlEscaping().serializeNulls().create();
+
+            String reqRefNo = "";
+            String jsonRequest = "";
+
+            // 1. Build JSON based on selected service
+            if ("CDSM_Enq".equals(selectedService)) {
+                NBC_RequestBean_CDSM_Enq req1 = new NBC_RequestBean_CDSM_Enq();
+                req1.setREQUEST_REFERENCE_NUMBER(txtReqRefNo.getText().trim());
+                req1.setSOURCE_ID(txtSourceId.getText().trim());
+                req1.setACCOUNT_NUMBER(txtAccountNo.getText().trim());
+                req1.setFINANCIAL_YEAR(txtFinancialYear.getText().trim());
+
+                reqRefNo = req1.getREQUEST_REFERENCE_NUMBER();
+                jsonRequest = gson.toJson(req1);
+            } else {
+                // Handle additional services here using their respective RequestBeans
+                JOptionPane.showMessageDialog(this, "Configure bean mapping for: " + selectedService);
+                return;
+            }
+
+            // 2. Generate Access Token
+            String token = AccessToken.encAccessToken(publicKeyPath);
+            txtAccessToken.setText(token);
+
+            // 3. Encrypt Request & Sign
+            EncRequestBean enReq = new EncRequestBean();
+            String encRequest = EncDec.encryptRequest(jsonRequest);
+            enReq.setREQUEST_REFERENCE_NUMBER(reqRefNo);
+            enReq.setREQUEST(encRequest);
+
+            String signedData = SigningRequestNBC.sign(jsonRequest, privateKeyPath);
+            enReq.setDIGI_SIGN(signedData);
+
+            // 4. Display Final Encrypted Request JSON
+            txtEncryptedRequest.setText(gson.toJson(enReq));
+
+        } catch (Exception ex) {
+            ex.printStackTrace();
+            JOptionPane.showMessageDialog(this, "Error: " + ex.getMessage(), "Encryption Failed", JOptionPane.ERROR_MESSAGE);
+        }
+    }
+
+    public static void main(String[] args) {
+        SwingUtilities.invokeLater(() -> {
+            new RequestEncryptorUI().setVisible(true);
+        });
+    }
+}
