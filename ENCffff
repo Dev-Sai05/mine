@@ -1,0 +1,99 @@
+package com.sbi.tcs.main;
+
+import java.io.IOException;
+
+import java.security.InvalidAlgorithmParameterException;
+import java.security.InvalidKeyException;
+import java.security.NoSuchAlgorithmException;
+import java.security.spec.InvalidParameterSpecException;
+import java.util.Scanner;
+
+import javax.crypto.BadPaddingException;
+import javax.crypto.IllegalBlockSizeException;
+import javax.crypto.NoSuchPaddingException;
+
+import org.apache.commons.codec.DecoderException;
+
+import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
+import com.sbi.tcs.bean.EncRequestBean;
+import com.sbi.tcs.bean.NBC_RequestBean_CDSM_Enq;
+import com.sbi.tcs.utils.AccessToken;
+import com.sbi.tcs.utils.EncDec;
+import com.sbi.tcs.utils.SigningRequest;
+import com.sbi.tcs.utils.SigningRequestNBC;
+
+//30002381536
+public class SendRequest_CDSM_Enq {
+
+	public static void main(String[] args) {
+		
+		NBC_RequestBean_CDSM_Enq req1= new NBC_RequestBean_CDSM_Enq();
+		
+		 Scanner sr = new Scanner(System.in);
+
+		    System.out.println("REQUEST_REFERENCE_NUMBER :");
+		    String REQUEST_REFERENCE_NUMBER = sr.nextLine();
+
+		    System.out.println("SOURCE_ID :");
+		    String SOURCE_ID = sr.nextLine();
+		    
+		   System.out.println("ACCOUNT_NUMBER :");
+		   String ACCOUNT_NUMBER = sr.nextLine();
+		   
+		   System.out.println("FINANCIAL_YEAR :");
+		   String FINANCIAL_YEAR = sr.nextLine();
+		   
+		   req1.setREQUEST_REFERENCE_NUMBER(REQUEST_REFERENCE_NUMBER);
+		   req1.setSOURCE_ID(SOURCE_ID);
+		   req1.setACCOUNT_NUMBER(ACCOUNT_NUMBER);
+		   req1.setFINANCIAL_YEAR(FINANCIAL_YEAR);
+
+
+		EncRequestBean enReq = new EncRequestBean();
+		String publicKeyPath ="D:\\Certificates_path_bkp\\Mobile_publicKey.cer";
+		String privateKeyPath ="D:\\Certificates_path_bkp\\key.pkcs12";
+		
+		//String privateKeyPath ="D:\\nbc\\nbc_private.pfx";
+		System.out.println("NBC>>>>>>>>"+privateKeyPath);
+		String token;																																												
+		try {
+			token = AccessToken.encAccessToken(publicKeyPath);
+			System.out.println("TOKEN::::::::::::::::::::::::::::::: " + token);
+		} catch (InvalidParameterSpecException | NoSuchAlgorithmException | DecoderException | IOException e1) {
+			e1.printStackTrace();
+		}
+	
+        Gson gson = new GsonBuilder().disableHtmlEscaping().serializeNulls().create();
+        
+        String jsonRequest = gson.toJson(req1);
+		String encRequest;
+		try {
+			System.out.println("Plain Request to be sent>>>"+gson.toJson(req1));
+			encRequest = EncDec.encryptRequest(jsonRequest);
+			
+			System.out.println("encRequest:::::::::::::::::::::::"+encRequest);	
+			enReq.setREQUEST_REFERENCE_NUMBER(req1.getREQUEST_REFERENCE_NUMBER());
+			enReq.setREQUEST(encRequest);
+			
+		} catch (InvalidKeyException | NoSuchAlgorithmException | NoSuchPaddingException
+				| InvalidAlgorithmParameterException | IllegalStateException | IllegalBlockSizeException
+				| BadPaddingException | IOException e) {
+			e.printStackTrace();
+		}
+	
+		
+		String signed_data;
+		try {
+//			signed_data = SigningRequest.sign(jsonRequest,privateKeyPath);
+			signed_data = SigningRequestNBC.sign(jsonRequest,privateKeyPath);
+			System.out.println("signed data is>>>>>>>>>>>>>>>"+signed_data);
+			enReq.setDIGI_SIGN(signed_data);
+		} catch (Exception e) {
+			e.printStackTrace();
+		}
+	
+		System.out.println("Encrypted request is>>>>>>>>"+gson.toJson(enReq));
+	}
+
+}
