@@ -453,4 +453,362 @@ public class BancsApiTesterUI extends JFrame {
         // Build clean suggested filename: ServiceName_RefNo_Timestamp.txt
         String serviceSlug = ((String) serviceDropdown.getSelectedItem()).replaceAll("[^a-zA-Z0-9_-]", "_");
         String refSlug = (lastRefNo != null && !lastRefNo.isEmpty())
-                ? "_" + lastRefNo.replaceAll(
+                ? "_" + lastRefNo.replaceAll("[^a-zA-Z0-9_-]", "_")
+                : "";
+        String timestamp = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss"));
+        String suggestedFileName = serviceSlug + refSlug + "_" + timestamp + ".txt";
+
+        JFileChooser fileChooser = new JFileChooser(lastExportDirectory);
+        fileChooser.setDialogTitle("Save Output as .txt");
+        fileChooser.setFileFilter(new FileNameExtensionFilter("Text Files (*.txt)", "txt"));
+        fileChooser.setSelectedFile(new File(lastExportDirectory, suggestedFileName));
+
+        // Optional checkbox inside Save dialog to include full crypto audit trail
+        JCheckBox includeCryptoCheck = new JCheckBox("Include AccessToken, AES Key & Encrypted Payload/Response", false);
+        fileChooser.setAccessory(includeCryptoCheck);
+
+        if (fileChooser.showSaveDialog(this) == JFileChooser.APPROVE_OPTION) {
+            File selectedFile = fileChooser.getSelectedFile();
+            if (!selectedFile.getName().toLowerCase().endsWith(".txt")) {
+                selectedFile = new File(selectedFile.getParentFile(), selectedFile.getName() + ".txt");
+            }
+            lastExportDirectory = selectedFile.getParentFile();
+
+            if (selectedFile.exists()) {
+                int overwrite = JOptionPane.showConfirmDialog(
+                        this,
+                        "File '" + selectedFile.getName() + "' already exists. Overwrite?",
+                        "Confirm Overwrite",
+                        JOptionPane.YES_NO_OPTION
+                );
+                if (overwrite != JOptionPane.YES_OPTION) return;
+            }
+
+            try {
+                String finalOutput;
+                if (includeCryptoCheck.isSelected() && lastResult != null) {
+                    StringBuilder sb = new StringBuilder();
+                    sb.append("SERVICE: ").append(serviceDropdown.getSelectedItem()).append("\n");
+                    sb.append("URL: ").append(urlField.getText().trim()).append("\n");
+                    sb.append("TIMESTAMP: ").append(LocalDateTime.now()).append("\n");
+                    sb.append("====================================================================\n");
+                    sb.append("ACCESS TOKEN:\n").append(lastResult.accessToken).append("\n\n");
+                    sb.append("AES KEY:\n").append(lastResult.aesKey).append("\n\n");
+                    sb.append("ENCRYPTED REQUEST:\n").append(lastResult.encryptedRequest).append("\n\n");
+                    sb.append("ENCRYPTED RESPONSE:\n").append(lastResult.encryptedResponse).append("\n");
+                    sb.append("====================================================================\n");
+                    sb.append("DECRYPTED RESPONSE:\n").append(contentToSave).append("\n");
+                    finalOutput = sb.toString();
+                } else {
+                    finalOutput = contentToSave;
+                }
+
+                Files.write(selectedFile.toPath(), finalOutput.getBytes(StandardCharsets.UTF_8));
+                responseStatsLabel.setText("Saved to: " + selectedFile.getName() + " (" + formatSize(finalOutput.length()) + ")");
+            } catch (IOException ex) {
+                JOptionPane.showMessageDialog(this, "Failed to save file:\n" + ex.getMessage(), "Save Error", JOptionPane.ERROR_MESSAGE);
+            }
+        }
+    }
+
+    private String formatSize(int charCount) {
+        if (charCount < 1024) return charCount + " chars";
+        double kb = charCount / 1024.0;
+        if (kb < 1024) return String.format("%.1f KB (%d chars)", kb, charCount);
+        return String.format("%.2f MB (%d chars)", kb / 1024.0, charCount);
+    }
+
+    // =========================================================================
+    // 4. BACKGROUND EXECUTION (Encrypt -> Sign -> HTTP POST -> Decrypt)
+    // =========================================================================
+    private void executeWorkflow() {
+        if (persistedPublicKeyPath.isEmpty() || persistedPrivateKeyPath.isEmpty()) {
+            JOptionPane.showMessageDialog(this, "Please attach both Public Key and Private Key.", "Missing Keys", JOptionPane.WARNING_MESSAGE);
+            return;
+        }
+
+        String selectedServiceName = (String) serviceDropdown.getSelectedItem();
+        ServiceDefinition def = serviceRegistry.get(selectedServiceName);
+
+        Map<String, String> inputValues = new LinkedHashMap<>();
+        for (Map.Entry<String, JTextField> entry : activeInputFields.entrySet()) {
+            inputValues.put(entry.getKey(), entry.getValue().getText().trim());
+        }
+
+        String tellerNo = tellerNoField.getText().trim();
+        String branchNo = branchNoField.getText().trim();
+        String apiUrl = urlField.getText().trim();
+
+        submitButton.setEnabled(false);
+        submitButton.setText("Processing...");
+        copyResponseBtn.setEnabled(false);
+        downloadTxtBtn.setEnabled(false);
+        responseStatsLabel.setText("Calling API...");
+        responseArea.setText("Encrypting request and calling " + apiUrl + " ...");
+
+        SwingWorker<ExecutionResult, Void> worker = new SwingWorker<ExecutionResult, Void>() {
+            @Override
+            protected ExecutionResult doInBackground() throws Exception {
+                long startTime = System.currentTimeMillis();
+
+                // 1. Generate AccessToken + AES Key (split on #####)
+                String tokenAndKey = AccessToken.encAccessToken(persistedPublicKeyPath);
+                String[] parts = tokenAndKey.split("#####", 2);
+                String accessTokenHeader = parts[0];
+                String aesKey = parts.length > 1 ? parts[1] : "";
+
+                // 2. Build Plain JSON Request for selected service
+                BuiltRequest built = def.builder.build(inputValues);
+
+                // 3. Encrypt & Sign Payload
+                String encRequest = EncDec.encryptRequest(built.plainJson);
+                String signedData = SigningRequestNBC.sign(built.plainJson, persistedPrivateKeyPath);
+
+                EncRequestBean enReq = new EncRequestBean();
+                enReq.setREQUEST_REFERENCE_NUMBER(built.requestRefNumber);
+                enReq.setREQUEST(encRequest);
+                enReq.setDIGI_SIGN(signedData);
+
+                String finalJsonPayload = gson.toJson(enReq);
+
+                // 4. Hit API Endpoint
+                HttpResponseData httpResp = sendPostRequest(apiUrl, finalJsonPayload, accessTokenHeader, tellerNo, branchNo);
+
+                // 5. Extract "RESPONSE" and Decrypt with AES Key
+                ObjectMapper mapper = new ObjectMapper();
+                JsonNode rootNode = mapper.readTree(httpResp.body);
+
+                String encryptedResponse = "";
+                String formattedDecryptedResponse;
+
+                if (rootNode.has("RESPONSE")) {
+                    encryptedResponse = rootNode.get("RESPONSE").asText();
+                    String decResponse = SBISFTP.decryptResponse(aesKey, encryptedResponse);
+                    formattedDecryptedResponse = formatJsonResponse(decResponse);
+                } else {
+                    formattedDecryptedResponse = "Raw Response (No 'RESPONSE' field found):\n" + httpResp.body;
+                }
+
+                long elapsedMs = System.currentTimeMillis() - startTime;
+
+                return new ExecutionResult(
+                        built.requestRefNumber,
+                        httpResp.statusCode,
+                        elapsedMs,
+                        accessTokenHeader,
+                        aesKey,
+                        finalJsonPayload,
+                        encryptedResponse.isEmpty() ? httpResp.body : encryptedResponse,
+                        formattedDecryptedResponse
+                );
+            }
+
+            @Override
+            protected void done() {
+                submitButton.setEnabled(true);
+                submitButton.setText("SUBMIT");
+                try {
+                    ExecutionResult res = get();
+                    lastResult = res;
+                    lastRefNo = res.requestRefNumber;
+
+                    responseArea.setText(res.decryptedResponse);
+                    responseArea.setCaretPosition(0);
+
+                    int lineCount = responseArea.getLineCount();
+                    responseStatsLabel.setText(String.format(
+                            "HTTP %d  |  %d ms  |  %d lines  |  %s",
+                            res.httpStatus,
+                            res.elapsedMs,
+                            lineCount,
+                            formatSize(res.decryptedResponse.length())
+                    ));
+
+                    copyResponseBtn.setEnabled(true);
+                    downloadTxtBtn.setEnabled(true);
+
+                    // Populate Optional Fields
+                    optAccessTokenField.setText(res.accessToken);
+                    optAesKeyField.setText(res.aesKey);
+                    optEncRequestArea.setText(res.encryptedRequest);
+                    optEncRequestArea.setCaretPosition(0);
+                    optEncResponseArea.setText(res.encryptedResponse);
+                    optEncResponseArea.setCaretPosition(0);
+                } catch (Exception ex) {
+                    Throwable cause = ex.getCause() != null ? ex.getCause() : ex;
+                    StringWriter sw = new StringWriter();
+                    cause.printStackTrace(new PrintWriter(sw));
+                    responseStatsLabel.setText("Execution Failed");
+                    responseArea.setText("Error during execution:\n" + sw);
+                    copyResponseBtn.setEnabled(true);
+                    downloadTxtBtn.setEnabled(true);
+                }
+            }
+        };
+        worker.execute();
+    }
+
+    // =========================================================================
+    // 5. HTTP & STREAMING JSON FORMATTING HELPERS (Optimized for Huge Payloads)
+    // =========================================================================
+    private static HttpResponseData sendPostRequest(String targetUrl, String jsonBody, String accessToken, String tellerNo, String branchNo) throws Exception {
+        disableSslVerification();
+
+        URL url = new URL(targetUrl);
+        HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+        conn.setRequestMethod("POST");
+        conn.setConnectTimeout(20000);
+        conn.setReadTimeout(60000); // Increased read timeout for large inquiry responses
+        conn.setDoOutput(true);
+
+        conn.setRequestProperty("Content-Type", "application/json");
+        conn.setRequestProperty("Accept", "*/*");
+        conn.setRequestProperty("AccessToken", accessToken);
+        conn.setRequestProperty("Teller-No", tellerNo);
+        conn.setRequestProperty("Branch-No", branchNo);
+
+        try (OutputStream os = conn.getOutputStream()) {
+            byte[] input = jsonBody.getBytes(StandardCharsets.UTF_8);
+            os.write(input, 0, input.length);
+            os.flush();
+        }
+
+        int responseCode = conn.getResponseCode();
+        InputStream is = (responseCode >= 200 && responseCode < 300)
+                ? conn.getInputStream()
+                : conn.getErrorStream();
+
+        if (is == null) {
+            is = new ByteArrayInputStream(new byte[0]);
+        }
+
+        StringBuilder response = new StringBuilder(65536); // Pre-allocate 64KB buffer for large responses
+        try (BufferedReader br = new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8), 32768)) {
+            String line;
+            while ((line = br.readLine()) != null) {
+                response.append(line.trim());
+            }
+        } finally {
+            conn.disconnect();
+        }
+        return new HttpResponseData(responseCode, response.toString());
+    }
+
+    private static String formatJsonResponse(String jsonResponse) {
+        try {
+            ObjectMapper mapper = new ObjectMapper();
+            Object json = mapper.readValue(jsonResponse, Object.class);
+            ObjectWriter writer = mapper.writerWithDefaultPrettyPrinter();
+            String prettyJson = writer.writeValueAsString(json);
+            return formatReportInfoArray(prettyJson);
+        } catch (Exception e) {
+            return jsonResponse;
+        }
+    }
+
+    private static String formatReportInfoArray(String json) {
+        StringBuilder result = new StringBuilder(json.length() + 1024);
+        String[] lines = json.split("\n");
+        for (String line : lines) {
+            if (line.trim().startsWith("\"REPORT_INFO\"")) {
+                result.append("  \"REPORT_INFO\":\n  [\n");
+                int start = line.indexOf('[');
+                int end = line.indexOf(']');
+                if (start != -1 && end != -1 && end > start) {
+                    String arrayContent = line.substring(start + 1, end);
+                    String[] items = arrayContent.split("\",\\s*\"");
+                    for (int i = 0; i < items.length; i++) {
+                        String item = items[i].replaceAll("^\\s*\"", "").replaceAll("\"\\s*$", "");
+                        result.append("    \"").append(item).append("\"");
+                        if (i != items.length - 1) result.append(",");
+                        result.append("\n");
+                    }
+                }
+                result.append("  ]\n");
+            } else {
+                result.append(line).append("\n");
+            }
+        }
+        return result.toString();
+    }
+
+    private static void disableSslVerification() throws NoSuchAlgorithmException, KeyManagementException {
+        TrustManager[] trustAllCerts = new TrustManager[]{
+            new X509TrustManager() {
+                @Override public X509Certificate[] getAcceptedIssuers() { return null; }
+                @Override public void checkClientTrusted(X509Certificate[] certs, String authType) {}
+                @Override public void checkServerTrusted(X509Certificate[] certs, String authType) {}
+            }
+        };
+        SSLContext sc = SSLContext.getInstance("TLS");
+        sc.init(null, trustAllCerts, new java.security.SecureRandom());
+        HttpsURLConnection.setDefaultSSLSocketFactory(sc.getSocketFactory());
+        HttpsURLConnection.setDefaultHostnameVerifier((hostname, session) -> true);
+    }
+
+    // =========================================================================
+    // 6. INTERNAL DATA MODELS
+    // =========================================================================
+    @FunctionalInterface
+    interface RequestBuilder {
+        BuiltRequest build(Map<String, String> inputs) throws Exception;
+    }
+
+    static class BuiltRequest {
+        final String requestRefNumber;
+        final String plainJson;
+
+        BuiltRequest(String requestRefNumber, String plainJson) {
+            this.requestRefNumber = requestRefNumber;
+            this.plainJson = plainJson;
+        }
+    }
+
+    static class ServiceDefinition {
+        final String name;
+        final String defaultUrl;
+        final List<String> inputFields;
+        final RequestBuilder builder;
+
+        ServiceDefinition(String name, String defaultUrl, List<String> inputFields, RequestBuilder builder) {
+            this.name = name;
+            this.defaultUrl = defaultUrl;
+            this.inputFields = inputFields;
+            this.builder = builder;
+        }
+    }
+
+    static class HttpResponseData {
+        final int statusCode;
+        final String body;
+
+        HttpResponseData(int statusCode, String body) {
+            this.statusCode = statusCode;
+            this.body = body;
+        }
+    }
+
+    static class ExecutionResult {
+        final String requestRefNumber;
+        final int httpStatus;
+        final long elapsedMs;
+        final String accessToken;
+        final String aesKey;
+        final String encryptedRequest;
+        final String encryptedResponse;
+        final String decryptedResponse;
+
+        ExecutionResult(String requestRefNumber, int httpStatus, long elapsedMs,
+                        String accessToken, String aesKey, String encryptedRequest,
+                        String encryptedResponse, String decryptedResponse) {
+            this.requestRefNumber = requestRefNumber;
+            this.httpStatus = httpStatus;
+            this.elapsedMs = elapsedMs;
+            this.accessToken = accessToken;
+            this.aesKey = aesKey;
+            this.encryptedRequest = encryptedRequest;
+            this.encryptedResponse = encryptedResponse;
+            this.decryptedResponse = decryptedResponse;
+        }
+    }
+}
