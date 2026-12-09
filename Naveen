@@ -1,0 +1,456 @@
+package com.tcs.bancs.microservices.service;
+
+import java.awt.*;
+import java.io.*;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.security.KeyManagementException;
+import java.security.NoSuchAlgorithmException;
+import java.security.cert.X509Certificate;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
+import java.util.*;
+import java.util.List;
+import java.awt.datatransfer.StringSelection;
+import javax.net.ssl.*;
+import javax.swing.*;
+import javax.swing.border.EmptyBorder;
+import javax.swing.border.TitledBorder;
+import javax.swing.filechooser.FileNameExtensionFilter;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.ObjectWriter;
+import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
+
+import com.tcs.bancs.microservices.reqbean.RequestBean_Long_Enquiry;
+import com.tcs.bancs.microservices.utils.AccessToken;
+import com.tcs.bancs.microservices.utils.EncDec;
+import com.tcs.bancs.microservices.utils.SBISFTP;
+import com.tcs.bancs.microservices.utils.SigningRequestNBC;
+
+public class BancsApiTesterUI extends JFrame {
+
+    private static final long serialVersionUID = 1L;
+
+    // --- Persisted Session State (Valid until utility closes) ---
+    private String persistedPublicKeyPath = "D:\\Encryption_Utility_26110110\\MetaData\\Certificates\\Mobile_publicKey.cer";
+    private String persistedPrivateKeyPath = "D:\\Encryption_Utility_26110110\\MetaData\\Certificates\\key.pkcs12";
+    private File lastExportDirectory = new File(System.getProperty("user.home"), "Desktop");
+
+    // --- Service Registry ---
+    private final Map<String, ServiceDefinition> serviceRegistry = new LinkedHashMap<>();
+    private final Map<String, JTextField> activeInputFields = new LinkedHashMap<>();
+
+    // --- Top Bar Components ---
+    private JComboBox<String> serviceDropdown;
+    private JTextField publicKeyField;
+    private JTextField privateKeyField;
+
+    // --- Left & Right Panels ---
+    private JPanel dynamicInputsPanel;
+    private JTextField tellerNoField;
+    private JTextField branchNoField;
+    private JTextField urlField;
+    private JButton submitButton;
+
+    // --- Main Response & Toolbar ---
+    private JTextArea responseArea;
+    private JLabel responseStatsLabel;
+    private JCheckBox wrapLinesCheck;
+    private JButton copyResponseBtn;
+    private JButton downloadTxtBtn;
+
+    // --- Optional Collapsible Drawer ---
+    private JToggleButton toggleOptionalBtn;
+    private JPanel optionalContainerPanel;
+    private JSplitPane responseAndOptionalSplit;
+    private JTextField optAccessTokenField;
+    private JTextField optAesKeyField;
+    private JTextArea optEncRequestArea;
+    private JTextArea optEncResponseArea;
+
+    // --- Last Execution Metadata (for suggested download filenames) ---
+    private String lastRefNo = "";
+    private ExecutionResult lastResult = null;
+
+    private final Gson gson = new GsonBuilder().disableHtmlEscaping().serializeNulls().create();
+
+    public static void main(String[] args) {
+        try {
+            UIManager.setLookAndFeel(UIManager.getSystemLookAndFeelClassName());
+        } catch (Exception ignored) {
+        }
+
+        SwingUtilities.invokeLater(() -> {
+            BancsApiTesterUI app = new BancsApiTesterUI();
+            app.setVisible(true);
+        });
+    }
+
+    public BancsApiTesterUI() {
+        setTitle("SBI BaNCS API Encryption & Decryption Utility");
+        setDefaultCloseOperation(JFrame.EXIT_ON_CLOSE);
+        setSize(1180, 820);
+        setMinimumSize(new Dimension(960, 680));
+        setLocationRelativeTo(null);
+
+        registerAllServices();
+        initComponents();
+        loadSelectedServiceUI();
+    }
+
+    // =========================================================================
+    // 1. ADD NEW SERVICES HERE (Only place you need to edit for new APIs!)
+    // =========================================================================
+    private void registerAllServices() {
+        registerService(new ServiceDefinition(
+                "Long Enquiry",
+                "https://sitcbsenquiryvks.sbi.co.in/LongEnquiryBancs",
+                Arrays.asList("Acc No", "Ref No", "Src Id"),
+                inputs -> {
+                    RequestBean_Long_Enquiry req = new RequestBean_Long_Enquiry();
+                    req.setAccountNumber(inputs.get("Acc No"));
+                    req.setRequestReferenceNumber(inputs.get("Ref No"));
+                    req.setSourceID(inputs.get("Src Id"));
+                    return new BuiltRequest(req.getRequestReferenceNumber(), gson.toJson(req));
+                }
+        ));
+
+        // Add additional services here using registerService(new ServiceDefinition(...));
+    }
+
+    private void registerService(ServiceDefinition def) {
+        serviceRegistry.put(def.name, def);
+    }
+
+    // =========================================================================
+    // 2. UI LAYOUT CONSTRUCTION
+    // =========================================================================
+    private void initComponents() {
+        JPanel root = new JPanel(new BorderLayout(10, 10));
+        root.setBorder(new EmptyBorder(12, 12, 12, 12));
+        setContentPane(root);
+
+        // --- TOP PANEL: Service Selector + Persistent Key Attachments ---
+        JPanel topPanel = new JPanel(new GridBagLayout());
+        topPanel.setBorder(BorderFactory.createCompoundBorder(
+                new TitledBorder("Configuration & Certificates (Persisted for Session)"),
+                new EmptyBorder(4, 8, 4, 8)
+        ));
+        GridBagConstraints gbc = new GridBagConstraints();
+        gbc.insets = new Insets(4, 6, 4, 6);
+        gbc.fill = GridBagConstraints.HORIZONTAL;
+
+        gbc.gridx = 0; gbc.gridy = 0; gbc.weightx = 0;
+        topPanel.add(new JLabel("Service Name:"), gbc);
+
+        serviceDropdown = new JComboBox<>(serviceRegistry.keySet().toArray(new String[0]));
+        serviceDropdown.setFont(new Font("SansSerif", Font.BOLD, 13));
+        serviceDropdown.addActionListener(e -> loadSelectedServiceUI());
+        gbc.gridx = 1; gbc.gridy = 0; gbc.weightx = 0.35;
+        topPanel.add(serviceDropdown, gbc);
+
+        gbc.gridx = 2; gbc.gridy = 0; gbc.weightx = 0;
+        topPanel.add(new JLabel("Public Key:"), gbc);
+
+        publicKeyField = new JTextField(persistedPublicKeyPath);
+        publicKeyField.setEditable(false);
+        gbc.gridx = 3; gbc.gridy = 0; gbc.weightx = 0.65;
+        topPanel.add(publicKeyField, gbc);
+
+        JButton attachPubBtn = new JButton("Attach");
+        attachPubBtn.addActionListener(e -> chooseKeyFile(true));
+        gbc.gridx = 4; gbc.gridy = 0; gbc.weightx = 0;
+        topPanel.add(attachPubBtn, gbc);
+
+        gbc.gridx = 2; gbc.gridy = 1; gbc.weightx = 0;
+        topPanel.add(new JLabel("Private Key:"), gbc);
+
+        privateKeyField = new JTextField(persistedPrivateKeyPath);
+        privateKeyField.setEditable(false);
+        gbc.gridx = 3; gbc.gridy = 1; gbc.weightx = 0.65;
+        topPanel.add(privateKeyField, gbc);
+
+        JButton attachPrivBtn = new JButton("Attach");
+        attachPrivBtn.addActionListener(e -> chooseKeyFile(false));
+        gbc.gridx = 4; gbc.gridy = 1; gbc.weightx = 0;
+        topPanel.add(attachPrivBtn, gbc);
+
+        root.add(topPanel, BorderLayout.NORTH);
+
+        // --- INPUTS & HEADERS SECTION (Resizable Horizontal Split) ---
+        JPanel topRequestSection = new JPanel(new BorderLayout(8, 8));
+
+        dynamicInputsPanel = new JPanel(new GridBagLayout());
+        JScrollPane leftScroll = new JScrollPane(dynamicInputsPanel);
+        leftScroll.setBorder(new TitledBorder("Inputs"));
+        leftScroll.getVerticalScrollBar().setUnitIncrement(16);
+
+        JPanel rightPanel = new JPanel(new GridBagLayout());
+        rightPanel.setBorder(BorderFactory.createCompoundBorder(
+                new TitledBorder("Headers & Endpoint"),
+                new EmptyBorder(4, 8, 4, 8)
+        ));
+        GridBagConstraints rgbc = new GridBagConstraints();
+        rgbc.insets = new Insets(5, 6, 5, 6);
+        rgbc.fill = GridBagConstraints.HORIZONTAL;
+
+        rgbc.gridx = 0; rgbc.gridy = 0; rgbc.weightx = 0;
+        rightPanel.add(new JLabel("Teller-No:"), rgbc);
+        tellerNoField = new JTextField("4375006");
+        rgbc.gridx = 1; rgbc.gridy = 0; rgbc.weightx = 1.0;
+        rightPanel.add(tellerNoField, rgbc);
+
+        rgbc.gridx = 0; rgbc.gridy = 1; rgbc.weightx = 0;
+        rightPanel.add(new JLabel("Branch-No:"), rgbc);
+        branchNoField = new JTextField("00437");
+        rgbc.gridx = 1; rgbc.gridy = 1; rgbc.weightx = 1.0;
+        rightPanel.add(branchNoField, rgbc);
+
+        rgbc.gridx = 0; rgbc.gridy = 2; rgbc.weightx = 0;
+        rightPanel.add(new JLabel("URL:"), rgbc);
+        urlField = new JTextField();
+        rgbc.gridx = 1; rgbc.gridy = 2; rgbc.weightx = 1.0;
+        rightPanel.add(urlField, rgbc);
+
+        rgbc.gridx = 0; rgbc.gridy = 3; rgbc.weighty = 1.0;
+        rightPanel.add(Box.createVerticalGlue(), rgbc);
+
+        JSplitPane inputHeaderSplit = new JSplitPane(JSplitPane.HORIZONTAL_SPLIT, leftScroll, rightPanel);
+        inputHeaderSplit.setResizeWeight(0.5);
+        inputHeaderSplit.setOneTouchExpandable(true);
+        topRequestSection.add(inputHeaderSplit, BorderLayout.CENTER);
+
+        // Submit Button Bar
+        JPanel submitBar = new JPanel(new FlowLayout(FlowLayout.CENTER, 12, 4));
+        submitButton = new JButton("SUBMIT");
+        submitButton.setFont(new Font("SansSerif", Font.BOLD, 14));
+        submitButton.setPreferredSize(new Dimension(170, 34));
+        submitButton.addActionListener(e -> executeWorkflow());
+        submitBar.add(submitButton);
+        topRequestSection.add(submitBar, BorderLayout.SOUTH);
+
+        // --- OUTPUT SECTION: Large Decrypted Response + Action Toolbar + Resizable Optional Drawer ---
+        JPanel outputSection = new JPanel(new BorderLayout(6, 6));
+
+        // Main Response Panel with Toolbar
+        JPanel responseContainer = new JPanel(new BorderLayout(4, 4));
+        responseContainer.setBorder(new TitledBorder("Response (Decrypted)"));
+
+        // Response Toolbar (Stats, Wrap Toggle, Copy, Download .txt)
+        JPanel responseToolbar = new JPanel(new BorderLayout());
+        responseToolbar.setBorder(new EmptyBorder(2, 6, 2, 6));
+
+        responseStatsLabel = new JLabel("Ready");
+        responseStatsLabel.setForeground(new Color(80, 80, 80));
+        responseToolbar.add(responseStatsLabel, BorderLayout.WEST);
+
+        JPanel actionButtonsPanel = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 0));
+        wrapLinesCheck = new JCheckBox("Word Wrap", false);
+        wrapLinesCheck.addActionListener(e -> {
+            responseArea.setLineWrap(wrapLinesCheck.isSelected());
+            responseArea.setWrapStyleWord(wrapLinesCheck.isSelected());
+        });
+
+        copyResponseBtn = new JButton("Copy");
+        copyResponseBtn.setEnabled(false);
+        copyResponseBtn.addActionListener(e -> copyResponseToClipboard());
+
+        downloadTxtBtn = new JButton("Download (.txt)");
+        downloadTxtBtn.setFont(new Font("SansSerif", Font.BOLD, 12));
+        downloadTxtBtn.setEnabled(false);
+        downloadTxtBtn.addActionListener(e -> downloadResponseAsTxt());
+
+        actionButtonsPanel.add(wrapLinesCheck);
+        actionButtonsPanel.add(copyResponseBtn);
+        actionButtonsPanel.add(downloadTxtBtn);
+        responseToolbar.add(actionButtonsPanel, BorderLayout.EAST);
+
+        responseContainer.add(responseToolbar, BorderLayout.NORTH);
+
+        // High-performance text area for huge outputs (lineWrap=false avoids layout lag on 100k+ chars)
+        responseArea = new JTextArea();
+        responseArea.setFont(new Font("Monospaced", Font.PLAIN, 13));
+        responseArea.setEditable(false);
+        responseArea.setLineWrap(false);
+        JScrollPane responseScroll = new JScrollPane(
+                responseArea,
+                JScrollPane.VERTICAL_SCROLLBAR_ALWAYS,
+                JScrollPane.HORIZONTAL_SCROLLBAR_AS_NEEDED
+        );
+        responseScroll.getVerticalScrollBar().setUnitIncrement(20);
+        responseContainer.add(responseScroll, BorderLayout.CENTER);
+
+        // Collapsible & Resizable Optional Section
+        JPanel optionalWrapper = new JPanel(new BorderLayout(4, 4));
+        toggleOptionalBtn = new JToggleButton("+ Optional (AccessToken, AES Key, Enc Request, Enc Resp)");
+        toggleOptionalBtn.setHorizontalAlignment(SwingConstants.LEFT);
+        toggleOptionalBtn.setFont(new Font("SansSerif", Font.BOLD, 12));
+        optionalWrapper.add(toggleOptionalBtn, BorderLayout.NORTH);
+
+        optionalContainerPanel = buildOptionalPanel();
+        optionalContainerPanel.setVisible(false);
+        optionalWrapper.add(optionalContainerPanel, BorderLayout.CENTER);
+
+        // Split between Response and Optional so both can grow/shrink dynamically
+        responseAndOptionalSplit = new JSplitPane(JSplitPane.VERTICAL_SPLIT, responseContainer, optionalWrapper);
+        responseAndOptionalSplit.setResizeWeight(1.0);
+        responseAndOptionalSplit.setOneTouchExpandable(true);
+        responseAndOptionalSplit.setDividerSize(6);
+
+        toggleOptionalBtn.addActionListener(e -> {
+            boolean expanded = toggleOptionalBtn.isSelected();
+            optionalContainerPanel.setVisible(expanded);
+            toggleOptionalBtn.setText(expanded
+                    ? "- Optional (AccessToken, AES Key, Enc Request, Enc Resp)"
+                    : "+ Optional (AccessToken, AES Key, Enc Request, Enc Resp)");
+            if (expanded) {
+                responseAndOptionalSplit.setDividerLocation(0.65);
+            } else {
+                responseAndOptionalSplit.setDividerLocation(1.0);
+            }
+            revalidate();
+            repaint();
+        });
+
+        outputSection.add(responseAndOptionalSplit, BorderLayout.CENTER);
+
+        // Master Vertical Split: Top (Inputs/Headers) vs Bottom (Huge Output Area)
+        JSplitPane masterSplit = new JSplitPane(JSplitPane.VERTICAL_SPLIT, topRequestSection, outputSection);
+        masterSplit.setResizeWeight(0.28); // Gives ~72% of window height to Output by default
+        masterSplit.setOneTouchExpandable(true);
+        masterSplit.setDividerSize(8);
+        root.add(masterSplit, BorderLayout.CENTER);
+    }
+
+    private JPanel buildOptionalPanel() {
+        JPanel panel = new JPanel(new GridBagLayout());
+        panel.setBorder(BorderFactory.createCompoundBorder(
+                new TitledBorder("Optional Crypto Diagnostics"),
+                new EmptyBorder(4, 6, 4, 6)
+        ));
+        GridBagConstraints gbc = new GridBagConstraints();
+        gbc.insets = new Insets(4, 6, 4, 6);
+        gbc.fill = GridBagConstraints.BOTH;
+
+        gbc.gridx = 0; gbc.gridy = 0; gbc.weightx = 0; gbc.weighty = 0;
+        panel.add(new JLabel("AccessToken:"), gbc);
+        optAccessTokenField = new JTextField();
+        optAccessTokenField.setEditable(false);
+        gbc.gridx = 1; gbc.gridy = 0; gbc.weightx = 0.5;
+        panel.add(optAccessTokenField, gbc);
+
+        gbc.gridx = 2; gbc.gridy = 0; gbc.weightx = 0;
+        panel.add(new JLabel("AES Key:"), gbc);
+        optAesKeyField = new JTextField();
+        optAesKeyField.setEditable(false);
+        gbc.gridx = 3; gbc.gridy = 0; gbc.weightx = 0.5;
+        panel.add(optAesKeyField, gbc);
+
+        gbc.gridx = 0; gbc.gridy = 1; gbc.weightx = 0; gbc.weighty = 1.0;
+        panel.add(new JLabel("Enc Request:"), gbc);
+        optEncRequestArea = new JTextArea(4, 25);
+        optEncRequestArea.setLineWrap(true);
+        optEncRequestArea.setEditable(false);
+        JScrollPane encReqScroll = new JScrollPane(optEncRequestArea);
+        gbc.gridx = 1; gbc.gridy = 1; gbc.weightx = 0.5;
+        panel.add(encReqScroll, gbc);
+
+        gbc.gridx = 2; gbc.gridy = 1; gbc.weightx = 0;
+        panel.add(new JLabel("Enc Resp:"), gbc);
+        optEncResponseArea = new JTextArea(4, 25);
+        optEncResponseArea.setLineWrap(true);
+        optEncResponseArea.setEditable(false);
+        JScrollPane encRespScroll = new JScrollPane(optEncResponseArea);
+        gbc.gridx = 3; gbc.gridy = 1; gbc.weightx = 0.5;
+        panel.add(encRespScroll, gbc);
+
+        return panel;
+    }
+
+    // =========================================================================
+    // 3. DYNAMIC INPUTS, FILE ATTACHMENTS & TXT DOWNLOAD
+    // =========================================================================
+    private void loadSelectedServiceUI() {
+        String selectedName = (String) serviceDropdown.getSelectedItem();
+        ServiceDefinition def = serviceRegistry.get(selectedName);
+        if (def == null) return;
+
+        urlField.setText(def.defaultUrl);
+        dynamicInputsPanel.removeAll();
+        activeInputFields.clear();
+
+        GridBagConstraints gbc = new GridBagConstraints();
+        gbc.insets = new Insets(5, 8, 5, 8);
+        gbc.fill = GridBagConstraints.HORIZONTAL;
+
+        int row = 0;
+        for (String fieldLabel : def.inputFields) {
+            gbc.gridx = 0; gbc.gridy = row; gbc.weightx = 0;
+            dynamicInputsPanel.add(new JLabel(fieldLabel + ":"), gbc);
+
+            JTextField textField = new JTextField(22);
+            activeInputFields.put(fieldLabel, textField);
+            gbc.gridx = 1; gbc.gridy = row; gbc.weightx = 1.0;
+            dynamicInputsPanel.add(textField, gbc);
+            row++;
+        }
+
+        gbc.gridx = 0; gbc.gridy = row; gbc.weighty = 1.0;
+        dynamicInputsPanel.add(Box.createVerticalGlue(), gbc);
+
+        dynamicInputsPanel.revalidate();
+        dynamicInputsPanel.repaint();
+    }
+
+    private void chooseKeyFile(boolean isPublicKey) {
+        JFileChooser chooser = new JFileChooser();
+        if (isPublicKey) {
+            chooser.setDialogTitle("Select Public Key (.cer / .crt)");
+            chooser.setFileFilter(new FileNameExtensionFilter("Certificates (*.cer, *.crt)", "cer", "crt"));
+            if (!persistedPublicKeyPath.isEmpty()) {
+                chooser.setCurrentDirectory(new File(persistedPublicKeyPath).getParentFile());
+            }
+        } else {
+            chooser.setDialogTitle("Select Private Key (.pkcs12 / .pfx / .p12)");
+            chooser.setFileFilter(new FileNameExtensionFilter("Keystore (*.pkcs12, *.p12, *.pfx)", "pkcs12", "p12", "pfx"));
+            if (!persistedPrivateKeyPath.isEmpty()) {
+                chooser.setCurrentDirectory(new File(persistedPrivateKeyPath).getParentFile());
+            }
+        }
+
+        if (chooser.showOpenDialog(this) == JFileChooser.APPROVE_OPTION) {
+            String path = chooser.getSelectedFile().getAbsolutePath();
+            if (isPublicKey) {
+                persistedPublicKeyPath = path;
+                publicKeyField.setText(path);
+            } else {
+                persistedPrivateKeyPath = path;
+                privateKeyField.setText(path);
+            }
+        }
+    }
+
+    private void copyResponseToClipboard() {
+        String text = responseArea.getText();
+        if (text != null && !text.isEmpty()) {
+            Toolkit.getDefaultToolkit().getSystemClipboard().setContents(new StringSelection(text), null);
+            responseStatsLabel.setText("Copied to clipboard! (" + formatSize(text.length()) + ")");
+        }
+    }
+
+    private void downloadResponseAsTxt() {
+        String contentToSave = responseArea.getText();
+        if (contentToSave == null || contentToSave.isEmpty()) {
+            JOptionPane.showMessageDialog(this, "No response available to download.", "Empty Response", JOptionPane.INFORMATION_MESSAGE);
+            return;
+        }
+
+        // Build clean suggested filename: ServiceName_RefNo_Timestamp.txt
+        String serviceSlug = ((String) serviceDropdown.getSelectedItem()).replaceAll("[^a-zA-Z0-9_-]", "_");
+        String refSlug = (lastRefNo != null && !lastRefNo.isEmpty())
+                ? "_" + lastRefNo.replaceAll(
