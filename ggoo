@@ -1,108 +1,12 @@
-import html
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
-import os
-import re
-import subprocess
 import threading
-import time
 import tkinter as tk
 from tkinter import ttk, scrolledtext
 import urllib.parse
-import urllib.request
 import webbrowser
 
-
-def find_chrome_exe() -> str | None:
-    candidates = [
-        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
-        os.path.expandvars(r"%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe"),
-    ]
-    for path in candidates:
-        if os.path.exists(path):
-            return path
-    return None
-
-
-def clean_text(raw_html: str) -> str:
-    text = re.sub(r"<script[\s\S]*?</script>", " ", raw_html, flags=re.I)
-    text = re.sub(r"<style[\s\S]*?</style>", " ", text, flags=re.I)
-    text = re.sub(r"<[^>]+>", " ", text)
-    text = html.unescape(text)
-    return re.sub(r"\s+", " ", text).strip()
-
-
-def fetch_using_real_chrome_profile(query: str) -> str:
-    """
-    Uses Chrome with the user's real Default profile (which already has corporate
-    PAC proxy & SSO cookies) and a secondary profile dir clone if Chrome is open,
-    or falls back to opening in Chrome and reading clipboard if copied.
-    """
-    chrome = find_chrome_exe()
-    if not chrome:
-        return "Chrome not found. Click 'Open in Google Chrome'."
-
-    # Use a dedicated persistent profile folder so you only sign in / pass proxy once,
-    # and subsequent queries reuse the cached proxy session without timing out.
-    persistent_profile = os.path.join(os.path.expanduser("~"), ".qa_chrome_profile")
-    os.makedirs(persistent_profile, exist_ok=True)
-
-    search_url = f"https://www.google.com/search?q={urllib.parse.quote_plus(query)}&hl=en"
-    cmd = [
-        chrome,
-        "--headless=new",
-        f"--user-data-dir={persistent_profile}",
-        "--proxy-auto-detect",
-        "--disable-gpu",
-        "--no-first-run",
-        "--dump-dom",
-        "--virtual-time-budget=7000",
-        search_url,
-    ]
-
-    startupinfo = subprocess.STARTUPINFO()
-    startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-
-    try:
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="ignore",
-            timeout=25,
-            startupinfo=startupinfo,
-        )
-    except subprocess.TimeoutExpired:
-        # Automatically fall back to opening in the user's active Chrome window
-        webbrowser.open_new_tab(search_url)
-        return (
-            "Headless mode is blocked from proxy SSO by group policy, so the search was "
-            "automatically opened in your active Chrome tab.\n\n"
-            "Tip: Select the AI Overview text in Chrome, press Ctrl+C, and click 'Paste from Clipboard' below."
-        )
-
-    dom = proc.stdout or ""
-    if not dom or "unusual traffic" in dom.lower():
-        webbrowser.open_new_tab(search_url)
-        return "Opened directly in your active Chrome window (headless session blocked by proxy/CAPTCHA)."
-
-    results = []
-    blocks = re.findall(r"<h3[^>]*>(.*?)</h3>([\s\S]{0,1200}?)(?=<h3|</div>\s*</div>\s*</div>)", dom, flags=re.I)
-    for title_html, tail_html in blocks:
-        title = clean_text(title_html)
-        snippet = clean_text(tail_html)
-        if title and len(title) > 3:
-            snippet = snippet[:320] + ("..." if len(snippet) > 320 else "")
-            results.append(f"• {title}\n  {snippet}\n")
-        if len(results) >= 5:
-            break
-
-    if not results:
-        webbrowser.open_new_tab(search_url)
-        return "Opened in Chrome so you can view Google's AI Overview directly."
-
-    return "\n".join(results)
+PORT = 8765
 
 
 class GoogleQuestionApp:
@@ -125,55 +29,66 @@ class GoogleQuestionApp:
         self.entry.bind("<Return>", lambda e: self.ask())
         self.entry.focus()
 
-        self.ask_btn = ttk.Button(input_row, text="Get Answer", command=self.ask)
-        self.ask_btn.pack(side="left", padx=(0, 6))
-
-        ttk.Button(input_row, text="Open in Chrome", command=self.open_in_chrome).pack(side="left", padx=(0, 6))
+        ttk.Button(input_row, text="Ask Google", command=self.ask).pack(side="left", padx=(0, 6))
         ttk.Button(input_row, text="Paste from Clipboard", command=self.paste_clipboard).pack(side="left")
 
-        self.status_var = tk.StringVar(value="Ready.")
+        self.status_var = tk.StringVar(value=f"Ready (listening on 127.0.0.1:{PORT}).")
         ttk.Label(top, textvariable=self.status_var, foreground="gray").pack(anchor="w")
 
         self.output = scrolledtext.ScrolledText(root, wrap="word", font=("Segoe UI", 10), padx=10, pady=10)
         self.output.pack(fill="both", expand=True, padx=10, pady=(0, 10))
 
+        self.start_local_receiver()
+
     def ask(self):
         q = self.query_var.get().strip()
         if not q:
             return
-        self.ask_btn.config(state="disabled")
-        self.status_var.set("Querying Google...")
-        self.output.delete("1.0", "end")
-        self.output.insert("end", "Fetching answer...\n")
-
-        def worker():
-            answer = fetch_using_real_chrome_profile(q)
-            self.root.after(0, lambda: self.show_result(answer, "Done."))
-
-        threading.Thread(target=worker, daemon=True).start()
-
-    def show_result(self, text: str, status: str):
-        self.output.delete("1.0", "end")
-        self.output.insert("end", text)
-        self.status_var.set(status)
-        self.ask_btn.config(state="normal")
-
-    def open_in_chrome(self):
-        q = self.query_var.get().strip()
-        if not q:
-            return
-        url = f"https://www.google.com/search?q={urllib.parse.quote_plus(q)}"
+        url = f"https://www.google.com/search?q={urllib.parse.quote_plus(q)}&hl=en"
         webbrowser.open_new_tab(url)
-        self.status_var.set("Opened Google Search in Chrome.")
+        self.status_var.set("Opened in Chrome. Click your 'Send to App' bookmark or copy & click Paste.")
 
     def paste_clipboard(self):
         try:
             clip = self.root.clipboard_get()
-            self.output.delete("1.0", "end")
-            self.output.insert("end", clip)
-            self.status_var.set("Loaded answer from clipboard.")
+            self.display_text(clip, "Loaded from clipboard.")
         except tk.TclError:
             self.status_var.set("Clipboard is empty.")
+
+    def display_text(self, text: str, status: str):
+        self.output.delete("1.0", "end")
+        self.output.insert("end", text)
+        self.status_var.set(status)
+
+    def start_local_receiver(self):
+        app = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", 0))
+                body = self.rfile.read(length).decode("utf-8", errors="ignore")
+                try:
+                    text = json.loads(body).get("text", "")
+                except Exception:
+                    text = body
+                app.root.after(0, lambda: app.display_text(text, "Received answer from Chrome!"))
+                self.send_response(200)
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.end_headers()
+                self.wfile.write(b"OK")
+
+            def do_OPTIONS(self):
+                self.send_response(200)
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.send_header("Access-Control-Allow-Methods", "POST, OPTIONS")
+                self.send_header("Access-Control-Allow-Headers", "Content-Type")
+                self.end_headers()
+
+            def log_message(self, format, *args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", PORT), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
 
 
 if __name__ == "__main__":
