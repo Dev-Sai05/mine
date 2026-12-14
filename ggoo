@@ -1,65 +1,102 @@
 import html
+import os
 import re
-import ssl
+import subprocess
 import threading
 import tkinter as tk
 from tkinter import ttk, scrolledtext
 import urllib.parse
-import urllib.request
 import webbrowser
 
-PROXY_HOST = "swglbdomdc:9090"
 
-# Configure corporate proxy opener (ignores internal SSL inspection cert warnings)
-proxy_handler = urllib.request.ProxyHandler({
-    "http": f"http://{PROXY_HOST}",
-    "https": f"http://{PROXY_HOST}",
-})
-ssl_ctx = ssl._create_unverified_context()
-opener = urllib.request.build_opener(proxy_handler, urllib.request.HTTPSHandler(context=ssl_ctx))
+def find_browser_exe() -> str | None:
+    """Locate Chrome or Edge already installed on Windows."""
+    candidates = [
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+        os.path.expandvars(r"%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe"),
+        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+    ]
+    for path in candidates:
+        if os.path.exists(path):
+            return path
+    return None
 
 
-def clean_html(raw_html: str) -> str:
-    text = re.sub(r"<[^>]+>", " ", raw_html)
+def clean_text(raw_html: str) -> str:
+    text = re.sub(r"<script[\s\S]*?</script>", " ", raw_html, flags=re.I)
+    text = re.sub(r"<style[\s\S]*?</style>", " ", text, flags=re.I)
+    text = re.sub(r"<[^>]+>", " ", text)
     text = html.unescape(text)
     return re.sub(r"\s+", " ", text).strip()
 
 
-def fetch_web_answer(query: str) -> str:
-    """
-    Queries DuckDuckGo's lightweight HTML endpoint through the corporate proxy
-    (which does not block non-JS HTTP requests like Google Search does) and also
-    provides a direct Google Search link.
-    """
-    encoded = urllib.parse.urlencode({"q": query})
-    url = f"https://html.duckduckgo.com/html/?{encoded}"
-    req = urllib.request.Request(
-        url,
-        headers={
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                          "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
-        },
+def fetch_from_google_headless(query: str) -> str:
+    browser = find_browser_exe()
+    if not browser:
+        return "Chrome or Edge executable not found. Click 'Open in Google Chrome' below."
+
+    search_url = f"https://www.google.com/search?q={urllib.parse.quote_plus(query)}&hl=en"
+    cmd = [
+        browser,
+        "--headless",
+        "--disable-gpu",
+        "--dump-dom",
+        "--virtual-time-budget=5000",
+        search_url,
+    ]
+
+    # Hide console window on Windows
+    startupinfo = subprocess.STARTUPINFO()
+    startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="ignore",
+        timeout=25,
+        startupinfo=startupinfo,
     )
-    with opener.open(req, timeout=20) as resp:
-        page = resp.read().decode("utf-8", errors="ignore")
+    dom = proc.stdout or ""
 
-    # Extract titles and snippets from search results
-    titles = re.findall(r'<a[^>]*class="result__a"[^>]*>(.*?)</a>', page, re.S)
-    snippets = re.findall(r'<a[^>]*class="result__snippet"[^>]*>(.*?)</a>', page, re.S)
+    if not dom:
+        return "No DOM returned from headless browser. Click 'Open in Google Chrome' to view directly."
 
-    if not snippets:
-        return "No direct text snippets extracted (proxy or CAPTCHA may have intercepted the request).\nClick 'Open in Google Chrome' below to view Google's full AI Overview."
+    if "unusual traffic" in dom.lower() or "/sorry/index" in dom.lower():
+        return (
+            "Google triggered a CAPTCHA check for headless mode.\n"
+            "Click 'Open in Google Chrome' to view the answer directly in your active Chrome window."
+        )
 
-    lines = []
-    for idx, (t, s) in enumerate(zip(titles[:5], snippets[:5]), start=1):
-        lines.append(f"{idx}. {clean_html(t)}\n   {clean_html(s)}\n")
-    return "\n".join(lines)
+    # Extract search result titles (<h3>) and nearby snippet text
+    results = []
+    blocks = re.findall(r"<h3[^>]*>(.*?)</h3>([\s\S]{0,1200}?)(?=<h3|</div>\s*</div>\s*</div>)", dom, flags=re.I)
+    for title_html, tail_html in blocks:
+        title = clean_text(title_html)
+        snippet = clean_text(tail_html)
+        if title and len(title) > 3:
+            # Trim excess trailing metadata from snippet
+            snippet = snippet[:320] + ("..." if len(snippet) > 320 else "")
+            results.append(f"• {title}\n  {snippet}\n")
+        if len(results) >= 5:
+            break
+
+    if not results:
+        return (
+            "Google loaded, but structured snippets could not be parsed (layout or AI Overview requires visual view).\n"
+            "Click 'Open in Google Chrome' to view the full answer."
+        )
+
+    return "\n".join(results)
 
 
 class GoogleQuestionApp:
     def __init__(self, root):
         self.root = root
-        self.root.title("Local Web Q&A Assistant (Proxy-Routed)")
+        self.root.title("Local Google Q&A Assistant")
         self.root.geometry("760x500")
 
         top = ttk.Frame(root, padding=10)
@@ -81,7 +118,8 @@ class GoogleQuestionApp:
 
         ttk.Button(input_row, text="Open in Google Chrome", command=self.open_in_chrome).pack(side="left")
 
-        self.status_var = tk.StringVar(value=f"Proxy configured: {PROXY_HOST}")
+        browser = find_browser_exe() or "None detected"
+        self.status_var = tk.StringVar(value=f"Browser engine: {browser}")
         ttk.Label(top, textvariable=self.status_var, foreground="gray").pack(anchor="w")
 
         self.output = scrolledtext.ScrolledText(root, wrap="word", font=("Segoe UI", 10), padx=10, pady=10)
@@ -92,21 +130,16 @@ class GoogleQuestionApp:
         if not q:
             return
         self.ask_btn.config(state="disabled")
-        self.status_var.set("Fetching answer through proxy...")
+        self.status_var.set("Querying Google via headless browser...")
         self.output.delete("1.0", "end")
-        self.output.insert("end", "Searching...\n")
+        self.output.insert("end", "Fetching results from Google...\n")
 
         def worker():
             try:
-                result = fetch_web_answer(q)
-                self.root.after(0, lambda: self.show_result(result, "Done."))
+                answer = fetch_from_google_headless(q)
+                self.root.after(0, lambda: self.show_result(answer, "Done."))
             except Exception as exc:
-                err_msg = (
-                    f"Request failed: {exc}\n\n"
-                    "If the corporate proxy requires NTLM/Kerberos authentication or blocks non-browser User-Agents, "
-                    "click 'Open in Google Chrome' to run the query directly in your authenticated Chrome session."
-                )
-                self.root.after(0, lambda: self.show_result(err_msg, "Error."))
+                self.root.after(0, lambda: self.show_result(f"Error: {exc}", "Failed."))
 
         threading.Thread(target=worker, daemon=True).start()
 
