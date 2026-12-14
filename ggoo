@@ -1,7 +1,9 @@
 import html
 import os
 import re
+import shutil
 import subprocess
+import tempfile
 import threading
 import tkinter as tk
 from tkinter import ttk, scrolledtext
@@ -10,13 +12,13 @@ import webbrowser
 
 
 def find_browser_exe() -> str | None:
-    """Locate Chrome or Edge already installed on Windows."""
+    """Locate Edge or Chrome already installed on Windows."""
     candidates = [
+        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
         r"C:\Program Files\Google\Chrome\Application\chrome.exe",
         r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
         os.path.expandvars(r"%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe"),
-        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
-        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
     ]
     for path in candidates:
         if os.path.exists(path):
@@ -35,35 +37,55 @@ def clean_text(raw_html: str) -> str:
 def fetch_from_google_headless(query: str) -> str:
     browser = find_browser_exe()
     if not browser:
-        return "Chrome or Edge executable not found. Click 'Open in Google Chrome' below."
+        return "Edge or Chrome executable not found. Click 'Open in Google Chrome' below."
 
+    temp_profile = tempfile.mkdtemp(prefix="qa_browser_")
     search_url = f"https://www.google.com/search?q={urllib.parse.quote_plus(query)}&hl=en"
+
     cmd = [
         browser,
-        "--headless",
+        "--headless=new",
+        f"--user-data-dir={temp_profile}",
+        "--proxy-server=http://swglbdomdc:9090",
+        "--ignore-certificate-errors",
         "--disable-gpu",
+        "--no-first-run",
+        "--no-default-browser-check",
         "--dump-dom",
-        "--virtual-time-budget=5000",
+        "--virtual-time-budget=6000",
         search_url,
     ]
 
-    # Hide console window on Windows
     startupinfo = subprocess.STARTUPINFO()
     startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
 
-    proc = subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="ignore",
-        timeout=25,
-        startupinfo=startupinfo,
-    )
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="ignore",
+            timeout=30,
+            startupinfo=startupinfo,
+        )
+    except subprocess.TimeoutExpired:
+        return (
+            "Headless browser timed out after 30s (corporate proxy authentication or NTLM prompt may be waiting).\n"
+            "Click 'Open in Google Chrome' to open the search directly in your authenticated browser window."
+        )
+    finally:
+        shutil.rmtree(temp_profile, ignore_errors=True)
+
     dom = proc.stdout or ""
+    err_log = (proc.stderr or "").strip()
 
     if not dom:
-        return "No DOM returned from headless browser. Click 'Open in Google Chrome' to view directly."
+        return (
+            f"No HTML returned by headless browser.\n"
+            f"Browser stderr: {err_log[:400] if err_log else 'Empty'}\n\n"
+            "Click 'Open in Google Chrome' to view the answer directly in Chrome."
+        )
 
     if "unusual traffic" in dom.lower() or "/sorry/index" in dom.lower():
         return (
@@ -71,14 +93,12 @@ def fetch_from_google_headless(query: str) -> str:
             "Click 'Open in Google Chrome' to view the answer directly in your active Chrome window."
         )
 
-    # Extract search result titles (<h3>) and nearby snippet text
     results = []
     blocks = re.findall(r"<h3[^>]*>(.*?)</h3>([\s\S]{0,1200}?)(?=<h3|</div>\s*</div>\s*</div>)", dom, flags=re.I)
     for title_html, tail_html in blocks:
         title = clean_text(title_html)
         snippet = clean_text(tail_html)
         if title and len(title) > 3:
-            # Trim excess trailing metadata from snippet
             snippet = snippet[:320] + ("..." if len(snippet) > 320 else "")
             results.append(f"• {title}\n  {snippet}\n")
         if len(results) >= 5:
@@ -86,7 +106,7 @@ def fetch_from_google_headless(query: str) -> str:
 
     if not results:
         return (
-            "Google loaded, but structured snippets could not be parsed (layout or AI Overview requires visual view).\n"
+            "Google loaded, but structured snippets could not be parsed.\n"
             "Click 'Open in Google Chrome' to view the full answer."
         )
 
@@ -130,7 +150,7 @@ class GoogleQuestionApp:
         if not q:
             return
         self.ask_btn.config(state="disabled")
-        self.status_var.set("Querying Google via headless browser...")
+        self.status_var.set("Querying Google via isolated headless browser...")
         self.output.delete("1.0", "end")
         self.output.insert("end", "Fetching results from Google...\n")
 
@@ -139,7 +159,8 @@ class GoogleQuestionApp:
                 answer = fetch_from_google_headless(q)
                 self.root.after(0, lambda: self.show_result(answer, "Done."))
             except Exception as exc:
-                self.root.after(0, lambda: self.show_result(f"Error: {exc}", "Failed."))
+                err_detail = f"{type(exc).__name__}: {exc}"
+                self.root.after(0, lambda: self.show_result(f"Error: {err_detail}", "Failed."))
 
         threading.Thread(target=worker, daemon=True).start()
 
