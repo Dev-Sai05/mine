@@ -1,0 +1,131 @@
+import html
+import re
+import ssl
+import threading
+import tkinter as tk
+from tkinter import ttk, scrolledtext
+import urllib.parse
+import urllib.request
+import webbrowser
+
+PROXY_HOST = "swglbdomdc:9090"
+
+# Configure corporate proxy opener (ignores internal SSL inspection cert warnings)
+proxy_handler = urllib.request.ProxyHandler({
+    "http": f"http://{PROXY_HOST}",
+    "https": f"http://{PROXY_HOST}",
+})
+ssl_ctx = ssl._create_unverified_context()
+opener = urllib.request.build_opener(proxy_handler, urllib.request.HTTPSHandler(context=ssl_ctx))
+
+
+def clean_html(raw_html: str) -> str:
+    text = re.sub(r"<[^>]+>", " ", raw_html)
+    text = html.unescape(text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def fetch_web_answer(query: str) -> str:
+    """
+    Queries DuckDuckGo's lightweight HTML endpoint through the corporate proxy
+    (which does not block non-JS HTTP requests like Google Search does) and also
+    provides a direct Google Search link.
+    """
+    encoded = urllib.parse.urlencode({"q": query})
+    url = f"https://html.duckduckgo.com/html/?{encoded}"
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                          "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+        },
+    )
+    with opener.open(req, timeout=20) as resp:
+        page = resp.read().decode("utf-8", errors="ignore")
+
+    # Extract titles and snippets from search results
+    titles = re.findall(r'<a[^>]*class="result__a"[^>]*>(.*?)</a>', page, re.S)
+    snippets = re.findall(r'<a[^>]*class="result__snippet"[^>]*>(.*?)</a>', page, re.S)
+
+    if not snippets:
+        return "No direct text snippets extracted (proxy or CAPTCHA may have intercepted the request).\nClick 'Open in Google Chrome' below to view Google's full AI Overview."
+
+    lines = []
+    for idx, (t, s) in enumerate(zip(titles[:5], snippets[:5]), start=1):
+        lines.append(f"{idx}. {clean_html(t)}\n   {clean_html(s)}\n")
+    return "\n".join(lines)
+
+
+class GoogleQuestionApp:
+    def __init__(self, root):
+        self.root = root
+        self.root.title("Local Web Q&A Assistant (Proxy-Routed)")
+        self.root.geometry("760x500")
+
+        top = ttk.Frame(root, padding=10)
+        top.pack(fill="x")
+
+        ttk.Label(top, text="Ask Question (non-sensitive queries only):").pack(anchor="w")
+
+        input_row = ttk.Frame(top)
+        input_row.pack(fill="x", pady=6)
+
+        self.query_var = tk.StringVar()
+        self.entry = ttk.Entry(input_row, textvariable=self.query_var, font=("Segoe UI", 10))
+        self.entry.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        self.entry.bind("<Return>", lambda e: self.ask())
+        self.entry.focus()
+
+        self.ask_btn = ttk.Button(input_row, text="Get Answer", command=self.ask)
+        self.ask_btn.pack(side="left", padx=(0, 6))
+
+        ttk.Button(input_row, text="Open in Google Chrome", command=self.open_in_chrome).pack(side="left")
+
+        self.status_var = tk.StringVar(value=f"Proxy configured: {PROXY_HOST}")
+        ttk.Label(top, textvariable=self.status_var, foreground="gray").pack(anchor="w")
+
+        self.output = scrolledtext.ScrolledText(root, wrap="word", font=("Segoe UI", 10), padx=10, pady=10)
+        self.output.pack(fill="both", expand=True, padx=10, pady=(0, 10))
+
+    def ask(self):
+        q = self.query_var.get().strip()
+        if not q:
+            return
+        self.ask_btn.config(state="disabled")
+        self.status_var.set("Fetching answer through proxy...")
+        self.output.delete("1.0", "end")
+        self.output.insert("end", "Searching...\n")
+
+        def worker():
+            try:
+                result = fetch_web_answer(q)
+                self.root.after(0, lambda: self.show_result(result, "Done."))
+            except Exception as exc:
+                err_msg = (
+                    f"Request failed: {exc}\n\n"
+                    "If the corporate proxy requires NTLM/Kerberos authentication or blocks non-browser User-Agents, "
+                    "click 'Open in Google Chrome' to run the query directly in your authenticated Chrome session."
+                )
+                self.root.after(0, lambda: self.show_result(err_msg, "Error."))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def show_result(self, text: str, status: str):
+        self.output.delete("1.0", "end")
+        self.output.insert("end", text)
+        self.status_var.set(status)
+        self.ask_btn.config(state="normal")
+
+    def open_in_chrome(self):
+        q = self.query_var.get().strip()
+        if not q:
+            return
+        url = f"https://www.google.com/search?q={urllib.parse.quote_plus(q)}"
+        webbrowser.open_new_tab(url)
+        self.status_var.set("Opened Google Search in browser.")
+
+
+if __name__ == "__main__":
+    root = tk.Tk()
+    GoogleQuestionApp(root)
+    root.mainloop()
